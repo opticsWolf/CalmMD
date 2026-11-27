@@ -115,7 +115,7 @@ impl InlineParser for CalmInlineParser {
         let (line, _segment) = reader.peek_line_bytes()?;
         match line.first().copied()? {
             b'[' => parse_wiki_link(arena, reader, &line),
-            b'=' => parse_delimited(arena, reader, &line, b"==", "mark", false),
+            b'=' => parse_mark(arena, reader, &line),
             // GFM owns `~~strikethrough~~`; CalmMD uses a single `~` for subscript.
             b'~' if line.get(1) != Some(&b'~') => {
                 parse_delimited(arena, reader, &line, b"~", "sub", true)
@@ -163,6 +163,25 @@ fn parse_wiki_link<'a>(
         encode_uri_component(target),
         escape_html(label)
     )))))
+}
+
+fn parse_mark(
+    arena: &mut Arena,
+    reader: &mut mordant::text::BlockReader,
+    line: &[u8],
+) -> Option<NodeRef> {
+    use super::marks::{mark_at_start, HIGHLIGHT_ALPHA};
+
+    let source = std::str::from_utf8(line).ok()?;
+    let mark = mark_at_start(source)?;
+    let content = escape_html(&source[mark.body]);
+    let html = if let Some(color) = mark.color {
+        format!("<mark style=\"background-color: #{color:06x}{HIGHLIGHT_ALPHA:02x}\">{content}</mark>")
+    } else {
+        format!("<mark>{content}</mark>")
+    };
+    reader.advance(mark.whole.end);
+    Some(arena.new_node(RawHtml::new(MultilineValue::from_string(html))))
 }
 
 fn parse_delimited<'a>(

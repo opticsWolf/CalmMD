@@ -4,11 +4,12 @@
 //! validates and stores it. The KV keys and JSON shapes stay compatible with the old TypeScript
 //! store so upgrading CalmMD does not discard saved sessions.
 
+use super::document_ref::DocumentRef;
 use super::history::HistoryStore;
+use crate::app::AppContext;
 use crate::kv;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use crate::app::AppContext;
 
 pub const SESSION_KEY: &str = "session";
 pub const SPACE_PREFIX: &str = "space/";
@@ -18,6 +19,8 @@ pub const SPACE_PREFIX: &str = "space/";
 pub struct SessionTabDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_ref: Option<DocumentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_id: Option<String>,
     pub cursor: usize,
@@ -80,7 +83,10 @@ impl Default for SessionDto {
 }
 
 fn string(value: Option<&Value>) -> Option<String> {
-    value.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
+    value
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn non_negative(value: Option<&Value>, fallback: usize) -> usize {
@@ -92,7 +98,9 @@ fn non_negative(value: Option<&Value>, fallback: usize) -> usize {
 }
 
 fn session_from_value(value: Option<&Value>) -> SessionDto {
-    let Some(value) = value else { return SessionDto::default() };
+    let Some(value) = value else {
+        return SessionDto::default();
+    };
     let tabs: Vec<SessionTabDto> = value
         .get("tabs")
         .and_then(Value::as_array)
@@ -102,11 +110,15 @@ fn session_from_value(value: Option<&Value>) -> SessionDto {
                 .filter_map(|tab| {
                     let path = string(tab.get("path"));
                     let draft_id = string(tab.get("draftId"));
-                    if path.is_none() && draft_id.is_none() {
+                    let document_ref = tab
+                        .get("documentRef")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok());
+                    if path.is_none() && draft_id.is_none() && document_ref.is_none() {
                         return None;
                     }
                     Some(SessionTabDto {
                         path,
+                        document_ref,
                         draft_id,
                         cursor: non_negative(tab.get("cursor"), 0),
                         top_line: non_negative(tab.get("topLine"), 0),
@@ -124,21 +136,35 @@ fn session_from_value(value: Option<&Value>) -> SessionDto {
         "files".into()
     };
     let width = non_negative(sidebar.and_then(|s| s.get("width")), 248).clamp(180, 480);
-    let view_mode = string(value.get("viewMode")).filter(|mode| matches!(mode.as_str(), "source" | "live" | "split" | "preview"));
+    let view_mode = string(value.get("viewMode"))
+        .filter(|mode| matches!(mode.as_str(), "source" | "live" | "split" | "preview"));
     SessionDto {
         v: 1,
         tabs,
         active,
         root: string(value.get("root")),
-        extra_roots: value.get("extraRoots").and_then(Value::as_array).into_iter().flatten()
-            .filter_map(|item| string(Some(item))).collect(),
+        extra_roots: value
+            .get("extraRoots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| string(Some(item)))
+            .collect(),
         expanded: value
             .get("expanded")
             .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
             .unwrap_or_default(),
         sidebar: SidebarDto {
-            open: sidebar.and_then(|s| s.get("open")).and_then(Value::as_bool).unwrap_or(true),
+            open: sidebar
+                .and_then(|s| s.get("open"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             view,
             width,
         },
@@ -147,8 +173,12 @@ fn session_from_value(value: Option<&Value>) -> SessionDto {
 }
 
 fn parse_session(raw: Option<&str>) -> SessionDto {
-    let Some(raw) = raw else { return SessionDto::default() };
-    let Ok(value) = serde_json::from_str::<Value>(raw) else { return SessionDto::default() };
+    let Some(raw) = raw else {
+        return SessionDto::default();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return SessionDto::default();
+    };
     session_from_value(Some(&value))
 }
 
@@ -181,7 +211,9 @@ fn validate_key(key: &str) -> Result<(), String> {
     if let Some(id) = key.strip_prefix(SPACE_PREFIX) {
         if !id.is_empty()
             && id.len() <= 100
-            && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         {
             kv::key_to_file(key)?;
             return Ok(());
@@ -202,13 +234,22 @@ impl<S: HistoryStore> SessionStore<S> {
 
     pub fn session(&self, key: &str) -> Result<Option<SessionDto>, String> {
         validate_key(key)?;
-        Ok(self.store.get(key)?.as_deref().map(|raw| parse_session(Some(raw))))
+        Ok(self
+            .store
+            .get(key)?
+            .as_deref()
+            .map(|raw| parse_session(Some(raw))))
     }
 
     pub fn set_session(&self, key: &str, session: &SessionDto) -> Result<(), String> {
         validate_key(key)?;
-        let normalised = parse_session(Some(&serde_json::to_string(session).map_err(|e| e.to_string())?));
-        self.store.set(key, &serde_json::to_string(&normalised).map_err(|e| e.to_string())?)
+        let normalised = parse_session(Some(
+            &serde_json::to_string(session).map_err(|e| e.to_string())?,
+        ));
+        self.store.set(
+            key,
+            &serde_json::to_string(&normalised).map_err(|e| e.to_string())?,
+        )
     }
 
     pub fn space(&self, id: &str) -> Result<Option<SpaceDto>, String> {
@@ -225,12 +266,21 @@ impl<S: HistoryStore> SessionStore<S> {
         let record = SpaceDto {
             v: 1,
             id: space.id.clone(),
-            name: if name.is_empty() { "Untitled Space".into() } else { name },
+            name: if name.is_empty() {
+                "Untitled Space".into()
+            } else {
+                name
+            },
             created_at: space.created_at,
             last_opened: space.last_opened,
-            session: parse_session(Some(&serde_json::to_string(&space.session).map_err(|e| e.to_string())?)),
+            session: parse_session(Some(
+                &serde_json::to_string(&space.session).map_err(|e| e.to_string())?,
+            )),
         };
-        self.store.set(&key, &serde_json::to_string(&record).map_err(|e| e.to_string())?)
+        self.store.set(
+            &key,
+            &serde_json::to_string(&record).map_err(|e| e.to_string())?,
+        )
     }
 
     pub fn remove_space(&self, id: &str) -> Result<(), String> {
@@ -250,7 +300,6 @@ impl<S: HistoryStore> SessionStore<S> {
     }
 }
 
-
 pub fn app_store(app: &AppContext) -> SessionStore<crate::core::history::AppHistoryStore> {
     SessionStore::new(crate::core::history::AppHistoryStore::new(app.clone()))
 }
@@ -259,7 +308,10 @@ pub fn app_store(app: &AppContext) -> SessionStore<crate::core::history::AppHist
 mod tests {
     use super::*;
     use crate::core::history::HistoryStore;
-    use std::{collections::HashMap, sync::{Arc, Mutex}};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
 
     #[derive(Clone, Default)]
     struct MemoryStore {
@@ -271,7 +323,10 @@ mod tests {
             Ok(self.values.lock().unwrap().get(key).cloned())
         }
         fn set(&self, key: &str, value: &str) -> Result<(), String> {
-            self.values.lock().unwrap().insert(key.to_owned(), value.to_owned());
+            self.values
+                .lock()
+                .unwrap()
+                .insert(key.to_owned(), value.to_owned());
             Ok(())
         }
         fn delete(&self, key: &str) -> Result<(), String> {
@@ -312,6 +367,7 @@ mod tests {
         let mut session = SessionDto::default();
         session.tabs.push(SessionTabDto {
             path: Some("C:/notes/a.md".into()),
+            document_ref: None,
             draft_id: None,
             cursor: 12,
             top_line: 3,
@@ -337,7 +393,10 @@ mod tests {
         store.save_space(&make("old", 10)).unwrap();
         store.save_space(&make("new", 20)).unwrap();
         let spaces = store.spaces().unwrap();
-        assert_eq!(spaces.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["new", "old"]);
+        assert_eq!(
+            spaces.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["new", "old"]
+        );
         store.remove_space("old").unwrap();
         assert_eq!(store.spaces().unwrap().len(), 1);
     }

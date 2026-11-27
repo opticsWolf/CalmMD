@@ -2,7 +2,8 @@ use super::*;
 use gpui_kit::{assets::IconName, component::checkbox::Checkbox};
 use std::{cell::RefCell, rc::Rc};
 
-const KEY: &str = "gpui/toolbar";
+const KEY: &str = "gpui/toolbar-v2";
+const LEGACY_KEY: &str = "gpui/toolbar";
 const SEPARATOR: &str = "|";
 const DEFAULT: &[&str] = &[
     "undo",
@@ -13,8 +14,8 @@ const DEFAULT: &[&str] = &[
     "bold",
     "italic",
     "strike",
-    "highlight",
     "code",
+    "highlight",
     "|",
     "bullets",
     "numbers",
@@ -57,8 +58,8 @@ const TOOLS: &[Tool] = &[
     tool!("bold", "Bold", Bold, FormatBold),
     tool!("italic", "Italic", Italic, FormatItalic),
     tool!("strike", "Strikethrough", Strikethrough, FormatStrike),
-    tool!("highlight", "Highlight", Highlighter, ToggleHighlight),
     tool!("code", "Inline Code", Code, FormatCode),
+    tool!("highlight", "Highlight", Highlighter, HighlightText),
     tool!("bullets", "Bullet List", List, FormatList),
     tool!("numbers", "Ordered List", ListOrdered, OrderedList),
     tool!("task", "Task List", ListTodo, FormatTask),
@@ -84,20 +85,45 @@ fn find(id: &str) -> Option<&'static Tool> {
 }
 
 pub(super) fn load(state: &WorkspaceState) -> Vec<String> {
-    let Some(raw) = calmmd_core::kv::read(state.context(), KEY).ok().flatten() else {
+    let current = calmmd_core::kv::read(state.context(), KEY).ok().flatten();
+    let legacy = current.is_none();
+    let Some(raw) = current.or_else(|| {
+        calmmd_core::kv::read(state.context(), LEGACY_KEY)
+            .ok()
+            .flatten()
+    }) else {
         return default_items();
     };
     let Ok(mut items) = serde_json::from_str::<Vec<String>>(&raw) else {
         return default_items();
     };
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|id| id == SEPARATOR || seen.insert(id.clone()));
     items.retain(|id| id == SEPARATOR || find(id).is_some());
+    if legacy {
+        let mut insert_at = items
+            .iter()
+            .position(|id| id == "strike")
+            .map_or(0, |i| i + 1);
+        for id in ["code", "highlight"] {
+            if let Some(index) = items.iter().position(|item| item == id) {
+                insert_at = index + 1;
+            } else {
+                if items.len() >= 40 {
+                    insert_at = insert_at.min(items.len() - 1);
+                }
+                items.insert(insert_at, id.into());
+                insert_at += 1;
+            }
+        }
+    }
     items.truncate(40);
     items
 }
 
-pub(super) fn render(items: &[String], border: Hsla, cx: &App) -> impl IntoElement {
-    let mut row = div()
-        .id("format-toolbar")
+pub(super) fn row(id: &'static str, border: Hsla) -> Stateful<Div> {
+    div()
+        .id(id)
         .h_flex()
         .items_center()
         .h(px(38.))
@@ -106,17 +132,23 @@ pub(super) fn render(items: &[String], border: Hsla, cx: &App) -> impl IntoEleme
         .border_color(border)
         .px(px(8.))
         .gap(px(3.))
-        .overflow_x_scroll();
+        .overflow_x_scroll()
+}
+
+pub(super) fn separator(border: Hsla) -> Div {
+    div()
+        .w(px(1.))
+        .h(px(18.))
+        .mx(px(5.))
+        .flex_shrink_0()
+        .bg(border)
+}
+
+pub(super) fn render(items: &[String], border: Hsla, cx: &App) -> impl IntoElement {
+    let mut row = row("format-toolbar", border);
     for id in items {
         if id == SEPARATOR {
-            row = row.child(
-                div()
-                    .w(px(1.))
-                    .h(px(18.))
-                    .mx(px(5.))
-                    .flex_shrink_0()
-                    .bg(border),
-            );
+            row = row.child(separator(border));
         } else if let Some(tool) = find(id) {
             let action = tool.action;
             row = row.child(

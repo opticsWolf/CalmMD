@@ -5,12 +5,13 @@
 //! detects on-disk conflicts and performs the atomic write. Draft keys and JSON stay compatible
 //! with the old webview store, so a running app can be upgraded without losing unsaved work.
 
+use super::document_ref::DocumentRef;
 use super::history::HistoryStore;
 use super::workspace::{decode_from_disk, encode_for_disk};
+use crate::app::AppContext;
 use crate::{fsops, kv};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, time::SystemTime};
-use crate::app::AppContext;
 
 pub const DRAFT_PREFIX: &str = "draft/";
 
@@ -24,6 +25,10 @@ pub struct DraftRecord {
     pub untitled_index: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_ref: Option<DocumentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
     pub updated_at: u128,
     #[serde(default = "default_eol")]
     pub eol: String,
@@ -48,6 +53,10 @@ pub struct PersistRequest {
     pub untitled_index: u32,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_ref: Option<DocumentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
     pub text: String,
     #[serde(default = "default_eol")]
     pub eol: String,
@@ -87,10 +96,15 @@ fn default_eol() -> String {
 
 fn draft_key(id: &str) -> Result<String, String> {
     let key = format!("{DRAFT_PREFIX}{id}");
-    if kv::key_to_file(&key).is_ok() { return Ok(key); }
+    if kv::key_to_file(&key).is_ok() {
+        return Ok(key);
+    }
     // GPUI uses full paths as autosave IDs; encode them into a safe, bounded KV key.
     use sha2::{Digest, Sha256};
-    Ok(format!("{DRAFT_PREFIX}path-{:x}", Sha256::digest(id.as_bytes())))
+    Ok(format!(
+        "{DRAFT_PREFIX}path-{:x}",
+        Sha256::digest(id.as_bytes())
+    ))
 }
 
 fn now_ms() -> u128 {
@@ -139,9 +153,17 @@ impl<S: HistoryStore> BufferStore<S> {
     pub fn drafts(&self) -> Result<Vec<DraftEntry>, String> {
         let mut out = Vec::new();
         for key in self.store.list(DRAFT_PREFIX)? {
-            let Some(raw) = self.store.get(&key)? else { continue };
-            let Ok(record) = serde_json::from_str::<DraftRecord>(&raw) else { continue };
-            if record.v != 1 || (record.text.is_empty() && record.path.as_deref().unwrap_or("").is_empty()) {
+            let Some(raw) = self.store.get(&key)? else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<DraftRecord>(&raw) else {
+                continue;
+            };
+            if record.v != 1
+                || (record.text.is_empty()
+                    && record.path.as_deref().unwrap_or("").is_empty()
+                    && record.document_ref.is_none())
+            {
                 continue;
             }
             out.push(DraftEntry {
@@ -161,6 +183,8 @@ impl<S: HistoryStore> BufferStore<S> {
             text: req.text.clone(),
             untitled_index: req.untitled_index,
             path: req.path.clone(),
+            document_ref: req.document_ref.clone(),
+            expected_revision: req.expected_revision,
             updated_at: now_ms(),
             eol: req.eol.clone(),
             bom: req.bom,
@@ -250,8 +274,13 @@ impl<S: HistoryStore> BufferStore<S> {
         }
         let mut record: DraftRecord = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         record.owner = Some(owner.to_owned());
-        self.store.set(&new_key, &serde_json::to_string(&record).map_err(|e| e.to_string())?)?;
-        if old_key != new_key { self.store.delete(&old_key)?; }
+        self.store.set(
+            &new_key,
+            &serde_json::to_string(&record).map_err(|e| e.to_string())?,
+        )?;
+        if old_key != new_key {
+            self.store.delete(&old_key)?;
+        }
         Ok(())
     }
 
@@ -260,15 +289,18 @@ impl<S: HistoryStore> BufferStore<S> {
         use std::io::Write;
         let path = req.path.as_deref().ok_or("This draft has no file path")?;
         safe_path(path)?;
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
             .map_err(|e| fsops::describe(&e))?;
-        file.write_all(encode_for_disk(&req.text, &req.eol, req.bom).as_bytes()).map_err(|e| fsops::describe(&e))?;
+        file.write_all(encode_for_disk(&req.text, &req.eol, req.bom).as_bytes())
+            .map_err(|e| fsops::describe(&e))?;
         file.sync_all().map_err(|e| fsops::describe(&e))?;
         self.delete_draft(&req.id)?;
         Ok(mtime_ms(path))
     }
 }
-
 
 pub fn app_store(app: &AppContext) -> BufferStore<crate::core::history::AppHistoryStore> {
     BufferStore::new(crate::core::history::AppHistoryStore::new(app.clone()))
@@ -278,7 +310,10 @@ pub fn app_store(app: &AppContext) -> BufferStore<crate::core::history::AppHisto
 mod tests {
     use super::*;
     use crate::core::history::HistoryStore;
-    use std::{collections::HashMap, sync::{Arc, Mutex}};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
 
     #[derive(Clone, Default)]
     struct MemoryStore {
@@ -290,7 +325,10 @@ mod tests {
             Ok(self.values.lock().unwrap().get(key).cloned())
         }
         fn set(&self, key: &str, value: &str) -> Result<(), String> {
-            self.values.lock().unwrap().insert(key.to_owned(), value.to_owned());
+            self.values
+                .lock()
+                .unwrap()
+                .insert(key.to_owned(), value.to_owned());
             Ok(())
         }
         fn delete(&self, key: &str) -> Result<(), String> {
@@ -317,6 +355,8 @@ mod tests {
             owner: Some("space:main".into()),
             untitled_index: 1,
             path,
+            document_ref: None,
+            expected_revision: None,
             text: text.into(),
             eol: "\n".into(),
             bom: false,
@@ -347,7 +387,9 @@ mod tests {
         store.persist(request(None, "draft", None)).unwrap();
 
         let path = path.to_string_lossy().into_owned();
-        let result = store.persist(request(Some(path.clone()), "body", None)).unwrap();
+        let result = store
+            .persist(request(Some(path.clone()), "body", None))
+            .unwrap();
         assert!(result.wrote);
         assert!(!result.conflict);
         assert!(result.mtime_ms.is_some());
@@ -362,7 +404,9 @@ mod tests {
         fs::write(&path, "theirs").unwrap();
         let store = BufferStore::new(MemoryStore::default());
 
-        let result = store.persist(request(Some(path.clone()), "mine", Some(1.0))).unwrap();
+        let result = store
+            .persist(request(Some(path.clone()), "mine", Some(1.0)))
+            .unwrap();
         assert!(result.conflict);
         assert!(!result.wrote);
         assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
@@ -427,7 +471,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("moved.md").to_string_lossy().into_owned();
         let store = BufferStore::new(MemoryStore::default());
-        let result = store.persist(request(Some(path.clone()), "unsaved", Some(123.0))).unwrap();
+        let result = store
+            .persist(request(Some(path.clone()), "unsaved", Some(123.0)))
+            .unwrap();
         assert!(result.conflict);
         assert!(!Path::new(&path).exists());
         assert_eq!(store.drafts().unwrap()[0].record.text, "unsaved");

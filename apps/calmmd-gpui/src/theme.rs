@@ -1,67 +1,169 @@
-//! CalmMD palettes translated from `src/styles/tokens.css` into GPUI Kit themes.
-//!
-//! Only the colours CalmMD actually uses are overridden; Kit's component
-//! tokens fill in the rest so buttons, lists and dialogs stay coherent.
+//! Native palettes use the same color tokens as the Tauri app.
 
-use gpui_kit::{App, Hsla, component::theme::{Theme, ThemeMode}, px, rgb};
+use gpui_kit::{
+    component::theme::{Theme, ThemeMode},
+    px, rgb, App, Global, Hsla,
+};
 
-fn translucent(color: u32, alpha: f32) -> Hsla {
-    Hsla {
-        a: alpha,
-        ..rgb(color).into()
-    }
+const TOKENS: &str = include_str!("../../../src/styles/tokens.css");
+const KEY: &str = "gpui-color-theme";
+
+pub const PALETTES: &[(&str, &str, bool)] = &[
+    ("snow", "Snow", false),
+    ("paper", "Paper", false),
+    ("github-light", "GitHub Light", false),
+    ("code-light", "Code Light", false),
+    ("solarized-light", "Solarized Light", false),
+    ("rose", "Ros\u{e9}", false),
+    ("parchment", "Parchment", false),
+    ("ink", "Ink", true),
+    ("github-dark", "GitHub Dark", true),
+    ("code-dark", "Code Dark", true),
+    ("midnight", "Midnight", true),
+    ("solarized-dark", "Solarized Dark", true),
+    ("fjord", "Fjord", true),
+    ("nightshade", "Nightshade", true),
+    ("forest", "Forest", true),
+];
+
+struct Appearance {
+    context: calmmd_core::AppContext,
+    selected: &'static str,
+}
+impl Global for Appearance {}
+
+pub fn init(cx: &mut App, context: calmmd_core::AppContext) {
+    let saved = calmmd_core::kv::read(&context, KEY).ok().flatten();
+    let selected = PALETTES
+        .iter()
+        .map(|entry| entry.0)
+        .find(|id| Some(*id) == saved.as_deref())
+        .unwrap_or("snow");
+    cx.set_global(Appearance { context, selected });
+    apply(cx, selected);
 }
 
-/// Installs the Snow/Paper light palette as the initial theme.
-pub fn init(cx: &mut App) {
-    Theme::change(ThemeMode::Light, None, cx);
-    apply(cx, ThemeMode::Light);
+pub fn selected(cx: &App) -> &'static str {
+    cx.global::<Appearance>().selected
 }
 
-/// Switches between the Snow/Paper light and Ink dark palettes.
+pub fn choose(cx: &mut App, id: &'static str) {
+    let appearance = cx.global_mut::<Appearance>();
+    appearance.selected = id;
+    let _ = calmmd_core::kv::write(&appearance.context, KEY, id);
+    apply(cx, id);
+}
+
 pub fn toggle(cx: &mut App) {
-    set(cx, !Theme::global(cx).mode.is_dark());
+    choose(
+        cx,
+        if Theme::global(cx).mode.is_dark() {
+            "snow"
+        } else {
+            "ink"
+        },
+    );
 }
 
-/// Selects a palette explicitly, also used by screenshot automation.
 pub fn set(cx: &mut App, dark: bool) {
-    let mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
-    Theme::change(mode, None, cx);
-    apply(cx, mode);
+    apply(cx, if dark { "ink" } else { "snow" });
 }
 
-fn apply(cx: &mut App, mode: ThemeMode) {
-    let dark = mode.is_dark();
-    Theme::update(cx, |theme| {
-        theme.mode = mode;
-        theme.font_size = px(16.0);
-        theme.mono_font_size = px(18.0);
-        theme.radius = px(8.0);
-        theme.radius_lg = px(10.0);
+pub fn css_color(value: &str) -> Option<Hsla> {
+    let value = value.trim();
+    if let Some(hex) = value.strip_prefix('#') {
+        return (hex.len() == 6)
+            .then(|| u32::from_str_radix(hex, 16).ok())
+            .flatten()
+            .map(|color| rgb(color).into());
+    }
+    let (components, alpha) = if let Some(value) = value.strip_prefix("rgba(") {
+        (value.strip_suffix(')')?, true)
+    } else {
+        (value.strip_prefix("rgb(")?.strip_suffix(')')?, false)
+    };
+    let mut parts = components.split(',').map(str::trim);
+    let r = parts.next()?.parse::<u8>().ok()?;
+    let g = parts.next()?.parse::<u8>().ok()?;
+    let b = parts.next()?.parse::<u8>().ok()?;
+    let a: f32 = if alpha {
+        parts.next()?.parse().ok()?
+    } else {
+        1.
+    };
+    if !(0. ..=1.).contains(&a) || parts.next().is_some() {
+        return None;
+    }
+    Some(Hsla {
+        a,
+        ..rgb(u32::from_be_bytes([0, r, g, b])).into()
+    })
+}
 
-        theme.background = if dark { rgb(0x16191f).into() } else { rgb(0xffffff).into() };
-        theme.foreground = if dark { rgb(0xd6dae1).into() } else { rgb(0x24272e).into() };
-        theme.muted = if dark { rgb(0x232833).into() } else { rgb(0xf5f6f8).into() };
-        theme.muted_foreground = if dark { rgb(0x9aa1ad).into() } else { rgb(0x565d6a).into() };
-        theme.border = if dark { rgb(0x303746).into() } else { rgb(0xe4ded2).into() };
-        theme.accent = rgb(0xe8a23b).into();
-        theme.accent_foreground = rgb(0x1f2a44).into();
-        theme.link = if dark { rgb(0x8ab4ff).into() } else { rgb(0x2f5e9e).into() };
-        theme.caret = if dark { rgb(0xe8a23b).into() } else { rgb(0x1f2a44).into() };
-        theme.selection = translucent(0xe8a23b, 0.26);
+fn block(selector: &str) -> &str {
+    TOKENS
+        .split_once(selector)
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .map_or("", |(block, _)| block)
+}
+
+fn token<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    block.lines().find_map(|line| {
+        let (name, value) = line.trim().split_once(':')?;
+        (name == key).then(|| value.trim().trim_end_matches(';'))
+    })
+}
+
+fn apply(cx: &mut App, id: &str) {
+    let dark = PALETTES.iter().any(|entry| entry.0 == id && entry.2);
+    let mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    let snow = block(":root {");
+    let ink = block(":root[data-theme='dark'] {");
+    let palette_selector = format!(
+        ":root{}[data-color-theme='{id}'] {{",
+        if dark { "[data-theme='dark']" } else { "" }
+    );
+    let palette = block(&palette_selector);
+    let color = |key, fallback| {
+        token(palette, key)
+            .or_else(|| dark.then(|| token(ink, key)).flatten())
+            .or_else(|| token(snow, key))
+            .and_then(css_color)
+            .unwrap_or(fallback)
+    };
+
+    Theme::change(mode, None, cx);
+    Theme::update(cx, |theme| {
+        theme.font_size = px(16.);
+        theme.mono_font_size = px(18.);
+        theme.radius = px(8.);
+        theme.radius_lg = px(10.);
+        theme.background = color("--bg", theme.background);
+        theme.foreground = color("--fg", theme.foreground);
+        theme.muted = color("--surface", theme.muted);
+        theme.muted_foreground = color("--fg-muted", theme.muted_foreground);
+        theme.border = color("--hairline-strong", theme.border);
+        theme.accent = color("--accent", theme.accent);
+        theme.accent_foreground = theme.foreground;
+        theme.link = color("--link", theme.link);
+        theme.caret = color("--caret", theme.caret);
+        theme.selection = color("--selection", theme.selection);
+        theme.primary = color("--primary", theme.primary);
+        theme.primary_foreground = color("--on-primary", theme.primary_foreground);
+        theme.primary_hover = color("--accent-strong", theme.primary);
+        theme.primary_active = theme.primary_hover;
+        theme.danger = color("--danger", theme.danger);
+        theme.popover = color("--surface-raised", theme.background);
+        theme.popover_foreground = theme.foreground;
+        theme.sidebar = theme.muted;
+        theme.sidebar_foreground = theme.foreground;
+        theme.sidebar_border = theme.border;
         theme.button = theme.muted;
         theme.button_foreground = theme.foreground;
         theme.input = theme.background;
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn palette_helper_preserves_opacity() {
-        let color = translucent(0xe8a23b, 0.26);
-        assert!((color.a - 0.26).abs() < f32::EPSILON);
-    }
 }

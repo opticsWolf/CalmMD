@@ -11,6 +11,8 @@ use rmcp::transport::streamable_http_server::{
 };
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
+#[cfg(feature = "okfgraph-library")]
+use std::sync::Mutex as StdMutex;
 use crate::app::AppContext;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
@@ -72,7 +74,96 @@ pub struct McpManager {
     app: AppContext,
     bridge: Arc<McpBridge>,
     workspace: Arc<WorkspaceRegistry>,
+    library: LibraryProvider,
     running: Mutex<Option<Running>>,
+}
+
+/// Shared access to the app's single OKFGraph database handle.
+#[derive(Clone, Default)]
+pub(super) struct LibraryProvider {
+    #[cfg(feature = "okfgraph-library")]
+    inner: Arc<StdMutex<Option<Arc<crate::core::library::Library>>>>,
+}
+
+impl LibraryProvider {
+    #[cfg(feature = "okfgraph-library")]
+    fn set(&self, library: Arc<crate::core::library::Library>) {
+        if let Ok(mut current) = self.inner.lock() {
+            *current = Some(library);
+        }
+    }
+
+    #[cfg(feature = "okfgraph-library")]
+    fn library(&self) -> Result<Arc<crate::core::library::Library>, String> {
+        self.inner.lock().map_err(|_| "The library is unavailable.".to_owned())?
+            .clone().ok_or_else(|| "The CalmMD library has not been initialized.".to_owned())
+    }
+
+    #[cfg(feature = "okfgraph-library")]
+    fn checked_library(&self, expected_id: &str) -> Result<Arc<crate::core::library::Library>, String> {
+        let library = self.library()?;
+        if library.id() != expected_id {
+            return Err("The requested libraryId does not match CalmMD's active library.".into());
+        }
+        Ok(library)
+    }
+
+    fn list(&self) -> Result<serde_json::Value, String> {
+        #[cfg(feature = "okfgraph-library")]
+        {
+            let library = self.library()?;
+            let notes = library.notes()?;
+            Ok(serde_json::json!({
+                "libraryId": library.id(),
+                "notes": notes.iter().map(note_json).collect::<Vec<_>>(),
+            }))
+        }
+        #[cfg(not(feature = "okfgraph-library"))]
+        { Err("This CalmMD build does not include the OKFGraph library.".into()) }
+    }
+
+    fn read(&self, library_id: &str, note_id: &str) -> Result<serde_json::Value, String> {
+        #[cfg(feature = "okfgraph-library")]
+        {
+            let note = self.checked_library(library_id)?.note(note_id)?;
+            Ok(serde_json::json!({ "note": note_json(&note.head), "markdown": note.markdown }))
+        }
+        #[cfg(not(feature = "okfgraph-library"))]
+        { let _ = (library_id, note_id); Err("This CalmMD build does not include the OKFGraph library.".into()) }
+    }
+
+    fn create(&self, library_id: &str, name: &str) -> Result<serde_json::Value, String> {
+        #[cfg(feature = "okfgraph-library")]
+        {
+            let library = self.checked_library(library_id)?;
+            let note = library.create_note(name)?;
+            Ok(serde_json::json!({ "libraryId": library.id(), "note": note_json(&note) }))
+        }
+        #[cfg(not(feature = "okfgraph-library"))]
+        { let _ = (library_id, name); Err("This CalmMD build does not include the OKFGraph library.".into()) }
+    }
+
+    fn write(&self, library_id: &str, note_id: &str, expected_revision: i64, markdown: &str) -> Result<serde_json::Value, String> {
+        #[cfg(feature = "okfgraph-library")]
+        {
+            let library = self.checked_library(library_id)?;
+            let note = library.save(note_id, expected_revision, markdown)?;
+            Ok(serde_json::json!({ "libraryId": library.id(), "note": note_json(&note) }))
+        }
+        #[cfg(not(feature = "okfgraph-library"))]
+        { let _ = (library_id, note_id, expected_revision, markdown); Err("This CalmMD build does not include the OKFGraph library.".into()) }
+    }
+}
+
+#[cfg(feature = "okfgraph-library")]
+fn note_json(note: &crate::core::library::NoteHead) -> serde_json::Value {
+    serde_json::json!({
+        "id": note.id,
+        "virtualPath": note.virtual_path,
+        "revision": note.revision,
+        "sourceRoot": note.source_root,
+        "sourcePath": note.source_path,
+    })
 }
 
 impl McpManager {
@@ -81,8 +172,14 @@ impl McpManager {
             bridge: McpBridge::new(app.clone()),
             app,
             workspace,
+            library: LibraryProvider::default(),
             running: Mutex::new(None),
         })
+    }
+
+    #[cfg(feature = "okfgraph-library")]
+    pub fn set_library(&self, library: Arc<crate::core::library::Library>) {
+        self.library.set(library);
     }
 
     fn saved_endpoint(&self) -> Option<SavedEndpoint> {
@@ -125,8 +222,9 @@ impl McpManager {
 
         let bridge = self.bridge.clone();
         let workspace = self.workspace.clone();
+        let library = self.library.clone();
         let service = StreamableHttpService::new(
-            move || Ok(CalmMdTools::new(bridge.clone(), workspace.clone())),
+            move || Ok(CalmMdTools::new(bridge.clone(), workspace.clone(), library.clone())),
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default(),
         );

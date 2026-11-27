@@ -69,6 +69,27 @@ pub fn search(root: &Path, query: &str, case_sensitive: bool, whole_word: bool) 
     if query.trim().is_empty() {
         return hits;
     }
+    visit_documents(root, |path, text| {
+        for (n, line) in text.lines().enumerate() {
+            if let Some(at) = find(line, query, case_sensitive, whole_word) {
+                hits.push(SearchHit {
+                    path: path.to_string_lossy().into_owned(),
+                    line: n,
+                    text: snippet(line, at),
+                });
+                if hits.len() >= MAX_HITS {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    hits
+}
+
+/// Visit searchable text documents below a root. Return false from the visitor
+/// to stop early, for example on cancellation or after reaching a result limit.
+pub fn visit_documents(root: &Path, mut visit: impl FnMut(&Path, &str) -> bool) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
@@ -98,20 +119,14 @@ pub fn search(root: &Path, query: &str, case_sensitive: bool, whole_word: bool) 
                 continue;
             }
             let Ok(text) = fs::read_to_string(&path) else { continue };
-            for (n, line) in text.lines().enumerate() {
-                if let Some(at) = find(line, query, case_sensitive, whole_word) {
-                    hits.push(SearchHit { path: path.to_string_lossy().into_owned(), line: n, text: snippet(line, at) });
-                    if hits.len() >= MAX_HITS {
-                        return hits;
-                    }
-                }
+            if !visit(&path, &text) {
+                return;
             }
         }
         // Visit subfolders in name order (the stack pops the last pushed first).
         subdirs.reverse();
         stack.extend(subdirs);
     }
-    hits
 }
 
 pub fn search_files(root: &str, query: &str, case_sensitive: bool, whole_word: bool) -> Vec<SearchHit> {

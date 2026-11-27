@@ -1,4 +1,5 @@
 //! Maps the text edited on the Preview page back to Markdown byte ranges.
+use calmmd_core::core::markdown::marks::{mark_color_suffix, marks};
 use gpui_kit::component::input::InputEdit;
 use gpui_kit::{
     px, FontStyle, FontWeight, HighlightStyle, Hsla, StrikethroughStyle, UnderlineStyle,
@@ -10,6 +11,7 @@ use std::ops::Range;
 pub(super) struct Projection {
     pub text: String,
     pub heading: Option<u8>,
+    prose: bool,
     parts: Vec<Part>,
 }
 
@@ -25,6 +27,8 @@ struct Marks {
     italic: bool,
     strike: bool,
     link: bool,
+    marker: Option<Hsla>,
+    code: bool,
 }
 
 impl Projection {
@@ -38,8 +42,12 @@ impl Projection {
             if let Some(Node::Heading(heading)) = root.children.first() {
                 this.heading = Some(heading.depth);
             }
+            this.prose = matches!(
+                root.children.first(),
+                Some(Node::Paragraph(_) | Node::Heading(_))
+            );
             for child in &root.children {
-                this.collect(child, source.len(), Marks::default());
+                this.collect(child, source, Marks::default());
             }
         }
         this.keep_trailing_space(source);
@@ -81,7 +89,26 @@ impl Projection {
         }
     }
 
-    fn collect(&mut self, node: &Node, source_len: usize, mut style: Marks) {
+    fn push_text(&mut self, value: &str, source: Range<usize>, style: Marks) {
+        if value.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(value);
+        self.parts.push(Part {
+            display: start..self.text.len(),
+            source,
+            style,
+        });
+    }
+
+    fn push_fragment(&mut self, raw: &str, base: usize, range: Range<usize>, style: Marks) {
+        let fragment = &raw[range.clone()];
+        let decoded = decode_fragment(fragment);
+        self.push_text(&decoded, base + range.start..base + range.end, style);
+    }
+
+    fn collect(&mut self, node: &Node, source_text: &str, mut style: Marks) {
         match node {
             Node::Strong(_) => style.bold = true,
             Node::Emphasis(_) => style.italic = true,
@@ -90,30 +117,72 @@ impl Projection {
             Node::Text(text) => {
                 if let Some(position) = &text.position {
                     let source = position.start.offset..position.end.offset;
-                    if source.end <= source_len {
-                        let start = self.text.len();
-                        self.text.push_str(&text.value);
-                        self.parts.push(Part {
-                            display: start..self.text.len(),
-                            source,
-                            style,
-                        });
+                    if let Some(raw) = source_text.get(source.clone()) {
+                        let mut spans = marks(raw).peekable();
+                        if spans.peek().is_none() {
+                            self.push_text(&text.value, source, style);
+                        } else {
+                            let mut cursor = 0;
+                            for mark in spans {
+                                self.push_fragment(
+                                    raw,
+                                    source.start,
+                                    cursor..mark.whole.start,
+                                    style,
+                                );
+                                self.push_fragment(
+                                    raw,
+                                    source.start,
+                                    mark.body,
+                                    Marks {
+                                        marker: Some(crate::preview::marks::highlight_color(
+                                            mark.color,
+                                        )),
+                                        ..style
+                                    },
+                                );
+                                cursor = mark.whole.end;
+                            }
+                            self.push_fragment(raw, source.start, cursor..raw.len(), style);
+                        }
                     }
                 }
                 return;
             }
-            // Keep the visual text of protected inline objects. Their markup is never editable here.
-            Node::InlineCode(_)
-            | Node::InlineMath(_)
-            | Node::Image(_)
-            | Node::ImageReference(_) => {
+            Node::InlineCode(code) => {
+                if let Some(position) = &code.position {
+                    let start = position.start.offset;
+                    let end = position.end.offset;
+                    if let Some(raw) = source_text.get(start..end) {
+                        let delimiter = raw.bytes().take_while(|&b| b == b'`').count();
+                        let inner = &raw[delimiter..raw.len() - delimiter];
+                        if inner == code.value {
+                            self.push_text(
+                                inner,
+                                start + delimiter..end - delimiter,
+                                Marks {
+                                    code: true,
+                                    ..style
+                                },
+                            );
+                            return;
+                        }
+                    }
+                }
+                self.text.push_str(&code.value);
+                return;
+            }
+            // The source of inline media and formulas stays protected.
+            Node::InlineMath(_) | Node::Image(_) | Node::ImageReference(_) => {
                 self.text.push_str(&match node {
                     Node::Image(image) => image.alt.clone(),
                     Node::ImageReference(image) => image.alt.clone(),
+                    Node::InlineMath(math) => crate::preview::math::editable_text(&math.value),
                     _ => node.to_string(),
                 });
                 return;
             }
+            Node::Html(_) => return,
             Node::Definition(_)
             | Node::FootnoteDefinition(_)
             | Node::Yaml(_)
@@ -130,10 +199,27 @@ impl Projection {
             self.text.push('\n');
         }
         if let Some(children) = node.children() {
+            let mut marker = style.marker;
+            let mut stack = Vec::new();
             for child in children {
-                self.collect(child, source_len, style);
+                if let Node::Html(html) = child {
+                    match crate::preview::marks::mark_tag(&html.value) {
+                        Some(Some(color)) => {
+                            stack.push(marker);
+                            marker = Some(color);
+                        }
+                        Some(None) => marker = stack.pop().unwrap_or(style.marker),
+                        None => {}
+                    }
+                    continue;
+                }
+                self.collect(child, source_text, Marks { marker, ..style });
             }
         }
+    }
+
+    pub fn is_inline_prose(&self) -> bool {
+        self.prose && self.is_editable()
     }
 
     pub fn is_editable(&self) -> bool {
@@ -143,6 +229,7 @@ impl Projection {
     pub fn decorations(
         &self,
         link: Hsla,
+        code: Hsla,
     ) -> impl Iterator<Item = (Range<usize>, HighlightStyle)> + '_ {
         self.parts
             .iter()
@@ -158,6 +245,7 @@ impl Projection {
                             color: None,
                         }),
                         color: style.link.then_some(link),
+                        background_color: style.marker.or_else(|| style.code.then_some(code)),
                         underline: style.link.then_some(UnderlineStyle {
                             thickness: px(1.),
                             color: Some(link),
@@ -245,7 +333,11 @@ impl Projection {
         };
         let mut result = source.to_owned();
         let typed = &new_text[inserted];
-        let insertion = escape(typed);
+        let insertion = if !first.style.code {
+            escape(typed)
+        } else {
+            typed.to_owned()
+        };
         if old.is_empty()
             && old.start == first.display.end
             && typed.starts_with(char::is_whitespace)
@@ -315,6 +407,20 @@ impl Projection {
     }
 }
 
+fn decode_fragment(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.contains(['\\', '&']) {
+        // The sentinels keep Markdown from trimming spaces at the fragment's edges.
+        if let Ok(Node::Root(root)) = to_mdast(&format!("x{raw}x"), &ParseOptions::gfm()) {
+            if let [Node::Paragraph(paragraph)] = root.children.as_slice() {
+                if let [Node::Text(text)] = paragraph.children.as_slice() {
+                    return std::borrow::Cow::Owned(text.value[1..text.value.len() - 1].to_owned());
+                }
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
 fn inline_wrappers(source: &str, mut range: Range<usize>, marks: Marks) -> Range<usize> {
     for (marker, active) in [
         ("***", marks.bold && marks.italic),
@@ -322,6 +428,7 @@ fn inline_wrappers(source: &str, mut range: Range<usize>, marks: Marks) -> Range
         ("**", marks.bold),
         ("__", marks.bold),
         ("~~", marks.strike),
+        ("`", marks.code),
         ("*", marks.italic),
         ("_", marks.italic),
     ] {
@@ -331,6 +438,24 @@ fn inline_wrappers(source: &str, mut range: Range<usize>, marks: Marks) -> Range
         {
             range.start -= marker.len();
             range.end += marker.len();
+        }
+    }
+    if marks.marker.is_some() {
+        if source[..range.start].ends_with("==") && source[range.end..].starts_with("==") {
+            range.start -= 2;
+            range.end += 2;
+            if let Some((_, width)) = mark_color_suffix(&source[range.end..]) {
+                range.end += width;
+            }
+        } else if source[range.end..].starts_with("</mark>") {
+            if let Some(start) = source[..range.start].rfind("<mark") {
+                if crate::preview::marks::mark_tag(&source[start..range.start])
+                    .is_some_and(|color| color.is_some())
+                {
+                    range.start = start;
+                    range.end += "</mark>".len();
+                }
+            }
         }
     }
     range

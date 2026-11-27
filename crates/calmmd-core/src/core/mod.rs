@@ -2,10 +2,13 @@
 
 pub mod autosave;
 pub mod buffers;
+pub mod document_ref;
 pub mod dto;
 pub mod export;
 pub mod highlight;
 pub mod history;
+#[cfg(feature = "okfgraph-library")]
+pub mod library;
 pub mod links;
 pub mod markdown;
 pub mod paths;

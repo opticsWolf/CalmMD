@@ -7,14 +7,36 @@ rust-version.workspace = true
 description = "CalmMD GPUI Kit desktop shell"
 default-run = "calmmd-gpui"
 
+[features]
+okfgraph-library = ["calmmd-core/okfgraph-library"]
+research-agent = ["okfgraph-library", "dep:futures", "dep:rig-agent", "dep:rig-core", "dep:rig-memory", "dep:rig-reqwest", "dep:base64", "dep:image"]
+
 [dependencies]
 gpui-kit = { version = "=0.10.0", features = ["syntect"] }
 calmmd-core = { path = "../../crates/calmmd-core" }
+gpui-pdf = { version = "=0.8.3", features = ["search"] }
+office2pdf = "=0.11.1"
+calamine = "=0.38.0"
+dunce = "1"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["sync", "rt", "time"] }
+futures = { version = "0.3", optional = true }
+rig-agent = { version = "=0.47.0", default-features = false, optional = true }
+rig-core = { version = "=0.47.0", default-features = false, features = ["reqwest", "rustls"], optional = true }
+rig-memory = { version = "=0.47.0", default-features = false, optional = true }
+rig-reqwest = { version = "=0.47.0", default-features = false, features = ["rustls"], optional = true }
+base64 = { version = "0.22", optional = true }
+image = { version = "=0.25.10", default-features = false, features = ["png", "bmp", "jpeg", "webp", "gif"], optional = true }
 rfd = "0.15"
 markdown = "1.0"
+mordant = { version = "0.10.1", features = ["math"] }
+roxmltree = "0.21"
+regex = "1"
 fs2 = "0.4"
+dirs = "6"
 
-[dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

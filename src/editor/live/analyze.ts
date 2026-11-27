@@ -167,8 +167,16 @@ export function analyzeInline(state: EditorState, from: number, to: number): Liv
         case 'Subscript':
         case 'Superscript': {
           const cls = name === 'Highlight' ? 'cm-live-highlight' : name === 'Subscript' ? 'cm-live-sub' : name === 'Superscript' ? 'cm-live-sup' : null;
-          if (cls) out.push({ kind: 'mark', from: ref.from, to: ref.to, cls });
-          if (!touches(state, ref.from, ref.to)) {
+          const color = name === 'Highlight'
+            ? /^\{(#[0-9a-f]{6})\}/i.exec(doc.sliceString(ref.to, Math.min(ref.to + 9, doc.length)))
+            : null;
+          const end = ref.to + (color?.[0].length ?? 0);
+          if (cls) out.push({
+            kind: 'mark', from: ref.from, to: ref.to, cls,
+            ...(color && { style: 'background-color: ' + color[1] + '59' }),
+          });
+          if (!touches(state, ref.from, end)) {
+            if (color) out.push({ kind: 'hide', from: ref.to, to: end });
             for (const markName of ['EmphasisMark', 'StrikethroughMark', 'HighlightMark', 'SubscriptMark', 'SuperscriptMark'])
               for (const m of children(node, markName)) out.push({ kind: 'hide', from: m.from, to: m.to });
           }

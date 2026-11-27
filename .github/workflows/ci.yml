@@ -15,6 +15,26 @@ defaults:
     shell: bash
 
 jobs:
+  research-agent:
+    name: Research agent feature (Rust 1.97.1)
+    runs-on: ubuntu-22.04
+    env:
+      LBUG_PREBUILT_CACHE_DIR: ${{ runner.temp }}/lbug-prebuilt
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux graphics and TLS libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 libvulkan-dev mesa-vulkan-drivers libxkbcommon-dev libwayland-dev libssl-dev pkg-config
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Check opt-in Rig and OKFGraph integration
+        run: cargo check --locked -p calmmd-gpui --features research-agent
+
   legacy-web:
     name: Legacy TypeScript tests (one-release compatibility window)
     runs-on: ubuntu-latest

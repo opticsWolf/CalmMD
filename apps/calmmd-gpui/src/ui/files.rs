@@ -16,6 +16,10 @@ enum FileOperation {
     NewDocument,
     NewFolder,
     CloseRoot,
+    #[cfg(feature = "okfgraph-library")]
+    Ingest,
+    #[cfg(feature = "okfgraph-library")]
+    OpenOriginal,
 }
 
 #[derive(Clone, PartialEq, Action)]
@@ -23,6 +27,14 @@ enum FileOperation {
 struct FileAction {
     path: String,
     operation: FileOperation,
+}
+
+#[cfg(feature = "okfgraph-library")]
+pub(super) fn open_original_action(path: String) -> Box<dyn Action> {
+    Box::new(FileAction {
+        path,
+        operation: FileOperation::OpenOriginal,
+    })
 }
 
 pub(super) fn register(cx: &mut App, windows: &WindowList) {
@@ -44,8 +56,58 @@ fn execute(action: FileAction, view: Entity<AppView>, window: &mut Window, cx: &
     let platform = active_view.platform.clone();
     let path = action.path;
     match action.operation {
+        #[cfg(feature = "okfgraph-library")]
+        FileOperation::Ingest => {
+            let database = active_view.sidebar.read(cx).database.clone();
+            database.update(cx, |database, cx| database.ingest(&path, window, cx));
+        }
+        #[cfg(feature = "okfgraph-library")]
+        FileOperation::OpenOriginal => {
+            use calmmd_core::core::document_ref::DocumentRef;
+            let DocumentRef::Library {
+                library_id,
+                note_id,
+            } = DocumentRef::from_key(&path)
+            else {
+                return;
+            };
+            let result = state.read(cx).services().library().and_then(|library| {
+                if library.id() != library_id {
+                    return Err("This library is unavailable.".into());
+                }
+                let original = library.note(&note_id)?.head.original_path()?;
+                Ok(original)
+            });
+            let result = match result {
+                Ok(original)
+                    if original
+                        .to_str()
+                        .is_some_and(|path| viewer::Format::of(path).is_some()) =>
+                {
+                    state.update(cx, |state, cx| {
+                        state.open_in_new_tab(&original.to_string_lossy(), cx)
+                    });
+                    Ok(())
+                }
+                Ok(original) => platform.open_original(&original),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                let message = format!("{} {error}", tr(cx, "Could not open the original file."));
+                state.update(cx, |state, cx| state.set_message(message, cx));
+            }
+        }
         FileOperation::Open | FileOperation::OpenInTab => state.update(cx, |state, cx| {
-            state.open_favourite(&path, action.operation == FileOperation::OpenInTab, cx)
+            let new_tab = action.operation == FileOperation::OpenInTab;
+            if viewer::Format::of(&path).is_some() && !Path::new(&path).is_dir() {
+                if new_tab {
+                    state.open_in_new_tab(&path, cx);
+                } else {
+                    state.open_document(&path, cx);
+                }
+            } else {
+                state.open_favourite(&path, new_tab, cx)
+            }
         }),
         FileOperation::Bookmark => state.update(cx, |state, cx| state.toggle_favourite(&path, cx)),
         FileOperation::CloseRoot => state.update(cx, |state, cx| {
@@ -202,6 +264,7 @@ impl Entry {
         self,
         state: &Entity<WorkspaceState>,
         favourites: &HashSet<String>,
+        selected_source: Option<&str>,
         cx: &mut Context<SidebarPanel>,
     ) -> AnyElement {
         let path = self.path;
@@ -210,24 +273,32 @@ impl Entry {
         let root = matches!(self.kind, EntryKind::Folder { root: true, .. });
         let directory = matches!(self.kind, EntryKind::Folder { .. }) || Path::new(&path).is_dir();
         let favourite = matches!(self.kind, EntryKind::Favourite);
-        let selected = state
-            .read(cx)
-            .active()
-            .is_some_and(|active| path_key(active) == path_key(&path));
-        let icon = match self.kind {
-            EntryKind::Folder { open: true, .. } => IconName::FolderOpen,
-            EntryKind::Folder { open: false, .. } => IconName::FolderClosed,
-            EntryKind::Document => IconName::FileText,
-            EntryKind::Favourite => IconName::Star,
+        let can_open = calmmd_core::core::paths::is_markdown_path(&path)
+            || viewer::Format::of(&path).is_some();
+        let selected_path = selected_source.or_else(|| state.read(cx).active());
+        let selected = selected_path.is_some_and(|active| path_key(active) == path_key(&path));
+        let icon: AnyElement = match self.kind {
+            EntryKind::Folder { open, .. } => file_icons::folder(open, cx).into_any_element(),
+            EntryKind::Favourite if directory => file_icons::folder(false, cx).into_any_element(),
+            EntryKind::Document | EntryKind::Favourite => {
+                file_icons::file(&path, cx).into_any_element()
+            }
         };
-        let selection = Theme::global(cx).selection;
+        let theme = Theme::global(cx);
+        let accent = theme.accent;
+        let entry_variant = ButtonCustomVariant::new(cx);
+        let bookmark_variant = navigation_action_variant(cx).foreground(if marked {
+            accent
+        } else {
+            theme.muted_foreground
+        });
         let caption = div()
             .h_flex()
             .w_full()
             .min_w(px(0.))
             .gap_2()
             .items_center()
-            .child(Icon::new(icon).size(px(15.)))
+            .child(icon)
             .child(
                 div()
                     .min_w(px(0.))
@@ -261,138 +332,149 @@ impl Entry {
         } else {
             "tree"
         };
-        div()
-            .id(SharedString::from(format!("{scope}:{path}")))
-            .h_flex()
-            .items_center()
-            .pl(px(6. + self.depth as f32 * 14.))
-            .pr_1()
-            .min_w(px(0.))
-            .when_some(dragged, |row, note| {
-                row.on_drag(note, |note, _, _, cx| {
-                    cx.new(|_| NoteDragPreview(basename(&note.path)))
+        let row = navigation_highlight(
+            div().id(SharedString::from(format!("{scope}:{path}"))),
+            selected,
+            accent,
+        )
+        .h_flex()
+        .items_center()
+        .pl(px(2. + self.depth as f32 * 14.))
+        .pr_1()
+        .min_w(px(0.))
+        .w_full()
+        .when_some(dragged, |row, note| {
+            row.on_drag(note, |note, _, _, cx| {
+                cx.new(|_| NoteDragPreview(basename(&note.path)))
+            })
+        })
+        .when_some(destination, |row, destination| {
+            row.drag_over::<DraggedNote>(move |style, _, _, _| style.bg(accent.opacity(0.24)))
+                .on_drop::<DraggedNote>(move |note, _, cx| {
+                    cx.stop_propagation();
+                    drop_state.update(cx, |state, cx| {
+                        if state.window_label() != note.window
+                            || path_key(&dirname(&note.path)) == path_key(&destination)
+                        {
+                            return;
+                        }
+                        if let Err(error) = state.services().workspace.move_document(
+                            state.window_label(),
+                            &note.path,
+                            &destination,
+                            None,
+                        ) {
+                            state.set_message(error, cx);
+                        }
+                    });
                 })
-            })
-            .when_some(destination, |row, destination| {
-                row.drag_over::<DraggedNote>(move |style, _, _, _| style.bg(selection))
-                    .on_drop::<DraggedNote>(move |note, _, cx| {
-                        cx.stop_propagation();
-                        drop_state.update(cx, |state, cx| {
-                            if state.window_label() != note.window
-                                || path_key(&dirname(&note.path)) == path_key(&destination)
-                            {
-                                return;
+        })
+        .child(
+            Button::new("entry")
+                .child(caption)
+                .accessibility_label(name)
+                .tooltip(path)
+                .custom(entry_variant)
+                .compact()
+                .flex_grow(1.)
+                .flex_shrink(1.)
+                .min_w(px(0.))
+                .on_click(cx.listener(move |sidebar, _, _, cx| {
+                    sidebar.selected_source = Some(open.clone());
+                    cx.notify();
+                    match self.kind {
+                        EntryKind::Folder { root, .. } => {
+                            let expanded = if root {
+                                &mut sidebar.collapsed_roots
+                            } else {
+                                &mut sidebar.expanded
+                            };
+                            if !expanded.remove(&open) {
+                                expanded.insert(open.clone());
                             }
-                            if let Err(error) = state.services().workspace.move_document(
-                                state.window_label(),
-                                &note.path,
-                                &destination,
-                                None,
-                            ) {
-                                state.set_message(error, cx);
-                            }
-                        });
-                    })
-            })
-            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                cx.stop_propagation();
-                context_menu(&menu_path, directory, root, favourite, marked, cx).show(
-                    event.position,
-                    window,
-                    cx,
-                );
-            })
-            .child(
-                Button::new("entry")
-                    .child(caption)
-                    .accessibility_label(name)
-                    .tooltip(path)
-                    .ghost()
-                    .compact()
-                    .flex_grow(1.)
-                    .flex_shrink(1.)
-                    .min_w(px(0.))
-                    .when(selected, |button| button.bg(selection))
-                    .on_click(cx.listener(move |sidebar, _, _, cx| {
-                        match self.kind {
-                            EntryKind::Folder { root, .. } => {
-                                let expanded = if root {
-                                    &mut sidebar.collapsed_roots
-                                } else {
-                                    &mut sidebar.expanded
-                                };
-                                if !expanded.remove(&open) {
-                                    expanded.insert(open.clone());
-                                }
-                                cx.notify();
-                            }
-                            EntryKind::Favourite => {
-                                sidebar.collapsed_roots.remove(&open);
-                                sidebar.expanded.insert(open.clone());
+                            cx.notify();
+                        }
+                        EntryKind::Favourite => {
+                            sidebar.collapsed_roots.remove(&open);
+                            sidebar.expanded.insert(open.clone());
+                            if directory || can_open {
                                 sidebar
                                     .state
                                     .update(cx, |state, cx| state.open_favourite(&open, false, cx));
                             }
-                            EntryKind::Document => sidebar
-                                .state
-                                .update(cx, |state, cx| state.open_document(&open, cx)),
                         }
-                    })),
-            )
-            .child(
-                Button::new("bookmark")
-                    .icon(if marked {
-                        IconName::BookmarkCheck
-                    } else {
-                        IconName::Bookmark
-                    })
-                    .ghost()
+                        EntryKind::Document if can_open => sidebar
+                            .state
+                            .update(cx, |state, cx| state.open_document(&open, cx)),
+                        EntryKind::Document => {}
+                    }
+                })),
+        )
+        .child(
+            Button::new("bookmark")
+                .icon(if marked {
+                    IconName::BookmarkCheck
+                } else {
+                    IconName::Bookmark
+                })
+                .custom(bookmark_variant)
+                .compact()
+                .toggled(marked)
+                .tooltip(mark_title)
+                .accessibility_label(mark_title)
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(
+                        Box::new(FileAction {
+                            path: bookmark.clone(),
+                            operation: FileOperation::Bookmark,
+                        }),
+                        cx,
+                    )
+                }),
+        )
+        .when(root, |row| {
+            row.child(
+                Button::new("close-root")
+                    .icon(IconName::X)
+                    .custom(navigation_action_variant(cx))
                     .compact()
-                    .toggled(marked)
-                    .tooltip(mark_title)
-                    .accessibility_label(mark_title)
+                    .tooltip(tr(cx, "Close Folder"))
+                    .accessibility_label(tr(cx, "Close Folder"))
                     .on_click(move |_, window, cx| {
                         window.dispatch_action(
                             Box::new(FileAction {
-                                path: bookmark.clone(),
-                                operation: FileOperation::Bookmark,
+                                path: close.clone(),
+                                operation: FileOperation::CloseRoot,
                             }),
                             cx,
                         )
                     }),
             )
-            .when(root, |row| {
-                row.child(
-                    Button::new("close-root")
-                        .icon(IconName::X)
-                        .ghost()
-                        .compact()
-                        .tooltip(tr(cx, "Close Folder"))
-                        .accessibility_label(tr(cx, "Close Folder"))
-                        .on_click(move |_, window, cx| {
-                            window.dispatch_action(
-                                Box::new(FileAction {
-                                    path: close.clone(),
-                                    operation: FileOperation::CloseRoot,
-                                }),
-                                cx,
-                            )
-                        }),
-                )
-            })
-            .into_any_element()
+        })
+        .context_menu(move |menu, _, cx| {
+            context_menu(menu, &menu_path, directory, root, favourite, marked, cx)
+        });
+        div().px_1().child(row).into_any_element()
     }
 }
 
 fn context_menu(
+    mut menu: PopupMenu,
     path: &str,
     directory: bool,
     root: bool,
     favourite: bool,
     marked: bool,
     cx: &App,
-) -> NativeMenu {
-    let add = |menu: NativeMenu, label, icon, operation| {
+) -> PopupMenu {
+    let add = |menu: PopupMenu, label, icon, operation| {
+        let icon = if operation == FileOperation::Open {
+            file_icons::menu_file(path)
+        } else if operation == FileOperation::Bookmark && marked {
+            tabler!("bookmark-off")
+        } else {
+            file_icons::menu_action(icon)
+        };
         menu.menu_with_icon(
             tr(cx, label),
             icon,
@@ -402,7 +484,20 @@ fn context_menu(
             }),
         )
     };
-    let mut menu = NativeMenu::new();
+    #[cfg(feature = "okfgraph-library")]
+    if directory || file_icons::supported(path) {
+        menu = add(
+            menu,
+            if directory {
+                "Ingest Folder"
+            } else {
+                "Ingest File"
+            },
+            IconName::Database,
+            FileOperation::Ingest,
+        )
+        .separator();
+    }
     if directory {
         menu = add(
             menu,
@@ -419,7 +514,8 @@ fn context_menu(
         if root {
             menu = add(menu, "Close Folder", IconName::X, FileOperation::CloseRoot);
         }
-    } else {
+    } else if calmmd_core::core::paths::is_markdown_path(path) || viewer::Format::of(path).is_some()
+    {
         menu = add(menu, "Open", IconName::FileText, FileOperation::Open);
         menu = add(
             menu,
@@ -427,13 +523,15 @@ fn context_menu(
             IconName::SquareArrowOutUpRight,
             FileOperation::OpenInTab,
         );
-        menu = add(menu, "Duplicate", IconName::Copy, FileOperation::Duplicate);
-        menu = add(
-            menu,
-            "Move to Folder",
-            IconName::FolderInput,
-            FileOperation::Move,
-        );
+        if calmmd_core::core::paths::is_markdown_path(path) {
+            menu = add(menu, "Duplicate", IconName::Copy, FileOperation::Duplicate);
+            menu = add(
+                menu,
+                "Move to Folder",
+                IconName::FolderInput,
+                FileOperation::Move,
+            );
+        }
     }
     if !root {
         menu = add(menu, "Rename", IconName::Pencil, FileOperation::Rename);
@@ -468,7 +566,7 @@ fn context_menu(
             FileOperation::Trash,
         );
     }
-    menu
+    menu.scrollable(false)
 }
 
 impl SidebarPanel {
@@ -497,19 +595,124 @@ impl SidebarPanel {
             }
         }
 
-        let mut view = div()
-            .v_flex()
-            .child(div().px_3().pb_1().child(Label::new(tr(cx, "FAVOURITES"))));
-        for path in values {
-            view = view.child(
-                Entry {
-                    path,
-                    depth: 0,
-                    kind: EntryKind::Favourite,
-                }
-                .row(&self.state, &favourites, cx),
-            );
+        let mut view = div().v_flex();
+        #[cfg(feature = "okfgraph-library")]
+        {
+            let target = self
+                .selected_source
+                .as_deref()
+                .filter(|path| {
+                    roots
+                        .iter()
+                        .any(|root| calmmd_core::core::paths::is_within(path, root))
+                })
+                .map(str::to_owned);
+            let database = self.database.clone();
+            let disabled = target.is_none() || database.read(cx).busy();
+            view = div()
+                .v_flex()
+                .child(
+                    div()
+                        .h_flex()
+                        .gap_1()
+                        .px_2()
+                        .pb_2()
+                        .child(
+                            Button::new("ingest-source-selection")
+                                .icon(IconName::Database)
+                                .label(tr(cx, "Ingest"))
+                                .compact()
+                                .disabled(disabled)
+                                .tooltip(target.clone().unwrap_or_else(|| {
+                                    tr(cx, "Select a source file or folder").to_owned()
+                                }))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(path) = &target {
+                                        database.update(cx, |database, cx| {
+                                            database.ingest(path, window, cx)
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("add-filesystem-root")
+                                .icon(IconName::FolderPlus)
+                                .ghost()
+                                .compact()
+                                .tooltip(tr(cx, "Add Folder"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(OpenFolder), cx)
+                                }),
+                        ),
+                )
+                .child(view);
         }
+        let theme = Theme::global(cx);
+        let accent = theme.accent;
+        let border = theme.border;
+        let collapsed = self.favourites_collapsed;
+        view = view.child(
+            div().px_1().child(
+                navigation_highlight(div().id("favourites-row"), false, accent).child(
+                    Button::new("favourites-section")
+                        .custom(ButtonCustomVariant::new(cx))
+                        .compact()
+                        .w_full()
+                        .toggled(!collapsed)
+                        .accessibility_label(tr(cx, "Favourites"))
+                        .tooltip(tr(
+                            cx,
+                            if collapsed {
+                                "Expand Favourites"
+                            } else {
+                                "Collapse Favourites"
+                            },
+                        ))
+                        .child(
+                            div()
+                                .h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(if collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .size(px(13.)),
+                                )
+                                .child(Icon::new(IconName::Star).size(px(15.)).text_color(accent))
+                                .child(Label::new(tr(cx, "Favourites"))),
+                        )
+                        .on_click(cx.listener(|sidebar, _, _, cx| {
+                            sidebar.favourites_collapsed = !sidebar.favourites_collapsed;
+                            cx.notify();
+                        })),
+                ),
+            ),
+        );
+        if !collapsed {
+            for path in values {
+                if !Path::new(&path).is_dir() && !file_icons::supported(&path) {
+                    continue;
+                }
+                view = view.child(
+                    Entry {
+                        path,
+                        depth: 1,
+                        kind: EntryKind::Favourite,
+                    }
+                    .row(
+                        &self.state,
+                        &favourites,
+                        self.selected_source.as_deref(),
+                        cx,
+                    ),
+                );
+            }
+        }
+        view = view.child(div().mx_2().my_1().border_t_1().border_color(border));
         if entries.is_empty() {
             view = view.child(
                 div().px_3().py_2().child(
@@ -521,7 +724,12 @@ impl SidebarPanel {
             );
         }
         for entry in entries {
-            view = view.child(entry.row(&self.state, &favourites, cx));
+            view = view.child(entry.row(
+                &self.state,
+                &favourites,
+                self.selected_source.as_deref(),
+                cx,
+            ));
         }
         view.into_any_element()
     }
@@ -551,7 +759,7 @@ fn walk(
         if entries.len() >= 5000 {
             break;
         }
-        if !child.is_dir && !calmmd_core::core::paths::is_markdown_path(&child.name) {
+        if !child.is_dir && !file_icons::supported(&child.name) {
             continue;
         }
         if state

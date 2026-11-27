@@ -3,14 +3,14 @@ use super::visual_edit::{changed_range, Projection};
 use super::*;
 use gpui_kit::base::text::{
     editor_host::{parse_markdown, BlockNode},
-    MarkdownExtensions, TextView, TextViewState,
+    MarkdownExtensions, RangeHighlight, TextView, TextViewState,
 };
-use gpui_kit::base::ElementExt as _;
-use gpui_kit::{
-    assets::IconName,
-    component::input::{
-        EditorState, InputEdit, InputEditsEvent, TextDecoration, TextDecorationCollection,
-    },
+use gpui_kit::base::{
+    input::{Editor as BareEditor, InputEditorStyle, WrappingIndent},
+    ElementExt as _,
+};
+use gpui_kit::component::input::{
+    EditorState, InputEdit, InputEditsEvent, TextDecoration, TextDecorationCollection,
 };
 use std::ops::Range;
 
@@ -34,11 +34,14 @@ pub(super) struct DocumentView {
     active: Option<BlockEdit>,
     parsed_source: SharedString,
     parsed_path: Option<String>,
-    rendered: Vec<Entity<TextViewState>>,
+    rendered: Vec<(Entity<TextViewState>, Arc<preview::RenderSource>)>,
     blocks: Vec<Range<usize>>,
     references: String,
     zoom: f32,
     page_width: Option<Pixels>,
+    scroll: ScrollHandle,
+    find_target: Option<(String, Range<usize>)>,
+    find_highlight: Option<Entity<TextViewState>>,
 }
 
 impl DocumentView {
@@ -60,6 +63,9 @@ impl DocumentView {
             references: String::new(),
             zoom: 1.0,
             page_width: None,
+            scroll: ScrollHandle::new(),
+            find_target: None,
+            find_highlight: None,
         }
     }
 
@@ -81,10 +87,20 @@ impl DocumentView {
             .then(|| edit.input.clone())
     }
 
+    pub fn is_visual_edit(&self, cx: &App) -> bool {
+        self.input(cx).is_some()
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|edit| edit.visual.is_some())
+    }
+
     fn begin_edit(
         &mut self,
         range: Range<usize>,
         append: bool,
+        click: Option<(Point<Pixels>, Pixels)>,
+        activate_structured: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -103,31 +119,68 @@ impl DocumentView {
         } else {
             "\n\n"
         };
-        let visual =
-            (self.mode == ViewMode::Preview).then(|| Projection::new(value, &self.references));
-        if visual
-            .as_ref()
-            .is_some_and(|visual| !append && !visual.is_editable())
-        {
+        let projected = Projection::new(value, &self.references);
+        let preview = self.mode == ViewMode::Preview;
+        if preview {
+            if !append && !projected.is_editable() {
+                return;
+            }
+        } else if !append && !activate_structured && !projected.is_inline_prose() {
+            // Let clicks on task boxes and other interactive blocks do their job.
             return;
         }
-        let editable = visual.as_ref().map_or(value, |visual| visual.text.as_str());
+
+        let editable = if preview {
+            projected.text.as_str()
+        } else {
+            value
+        };
+        let cursor = click.map_or(editable.len(), |(position, width)| {
+            if preview || projected.is_inline_prose() {
+                let layout = InlineLayout::new(
+                    Some(&projected),
+                    self.zoom,
+                    &projected.text,
+                    window,
+                    cx,
+                    width,
+                );
+                let offset = layout.closest_offset(position);
+                if preview {
+                    offset
+                } else {
+                    projected
+                        .source_selection(value, offset..offset)
+                        .map_or(value.len(), |range| range.start)
+                }
+            } else {
+                InlineLayout::new(None, self.zoom, value, window, cx, width)
+                    .closest_offset(position)
+            }
+        });
         let input = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .line_number(false)
                 .folding(false)
-                .default_value(editable);
-            if visual.is_some() {
-                editor = editor.soft_wrap(true).scroll_beyond_last_line(Some(0));
-                editor.set_scrollbar_renderer(Some(std::rc::Rc::new(|_, _, _| {
-                    div().into_any_element()
-                })));
-            }
+                .default_value(editable)
+                .soft_wrap(true)
+                .wrapping_indent(WrappingIndent::None)
+                .scroll_beyond_last_line(Some(0));
+            editor
+                .set_scrollbar_renderer(Some(std::rc::Rc::new(|_, _, _| div().into_any_element())));
             editor
         });
         let selection = cx.observe(&input, |_, _, cx| cx.notify());
+        let visual = preview.then_some(projected);
         let decorations = input.update(cx, |input, cx| {
-            input.set_selected_range(editable.len()..editable.len(), cx);
+            let theme = Theme::global(cx);
+            input.set_editor_style(InputEditorStyle {
+                foreground: theme.foreground,
+                selection: theme.selection,
+                caret: theme.caret,
+                ..Default::default()
+            });
+            input.set_selected_range(cursor..cursor, cx);
             input.create_decorations_collection(Vec::new(), cx)
         });
         if let Some(visual) = &visual {
@@ -245,7 +298,7 @@ impl DocumentView {
             )?;
             return Some(edit.range.start + selection.start..edit.range.start + selection.end);
         }
-        if self.mode != ViewMode::Preview
+        if !matches!(self.mode, ViewMode::Preview | ViewMode::Live)
             || self.parsed_path.as_deref() != state.active()
             || self.parsed_source.as_ref() != state.text()
         {
@@ -254,8 +307,8 @@ impl DocumentView {
         self.blocks
             .iter()
             .zip(&self.rendered)
-            .filter_map(|(block, rendered)| {
-                let selection = rendered.read(cx).selected_source_range()?;
+            .filter_map(|(block, (rendered, mapping))| {
+                let selection = mapping.original(rendered.read(cx).selected_source_range()?);
                 let end = selection.end.min(block.len());
                 (selection.start < end).then_some(block.start + selection.start..block.start + end)
             })
@@ -302,8 +355,22 @@ impl DocumentView {
             .find(|range| range.end >= offset)
             .cloned();
         if let Some(range) = range {
-            self.begin_edit(range, false, window, cx);
+            self.begin_edit(range, false, None, true, window, cx);
         }
+    }
+
+    pub fn clear_find(&mut self, cx: &mut Context<Self>) {
+        self.find_target = None;
+        if let Some(text) = self.find_highlight.take() {
+            text.update(cx, |text, cx| text.clear_range_highlights(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn reveal_find(&mut self, path: String, range: Range<usize>, cx: &mut Context<Self>) {
+        self.clear_find(cx);
+        self.active = None;
+        self.find_target = Some((path, range));
     }
 
     pub fn finish_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -320,89 +387,53 @@ impl DocumentView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let accent = Theme::global(cx).accent;
-        let text = edit.input.read(cx).value();
+        let input = edit.input.read(cx);
+        let text = input.value();
+        // GPUI 0.10 reserves a six-pixel code-editor gutter even with line
+        // numbers and folding disabled. Use the measured gutter after layout.
+        let gutter = input.text_origin_offset().unwrap_or(px(6.));
         let visual = edit.visual.as_ref();
-        let size = visual
-            .and_then(|visual| visual.heading)
-            .map_or(18., |level| match level {
-                1 => 32.,
-                2 => 26.,
-                3 => 22.,
-                _ => 18.,
-            })
-            * self.zoom;
-        let height = if visual.is_some() {
-            let width = self
-                .page_width
-                .unwrap_or_else(|| window.viewport_size().width.min(px(840. * self.zoom)));
-            let available = (width - px(128. * self.zoom + 24.)).max(px(24.));
-            let font = Font {
-                weight: FontWeight::BOLD,
-                ..font("Georgia")
-            };
-            let runs = [TextRun {
-                len: text.len(),
-                font,
-                color: Theme::global(cx).foreground,
-                ..Default::default()
-            }];
-            let rows = window
-                .text_system()
-                .shape_text(text.clone(), px(size), &runs, Some(available), None)
-                .map(|lines| {
-                    lines
-                        .iter()
-                        .map(|line| 1 + line.wrap_boundaries().len())
-                        .sum::<usize>()
-                })
-                .unwrap_or_else(|_| text.split('\n').count())
-                .max(text.split('\n').count());
-            px(size * 1.5).ceil() * rows as f32 + px(12.)
-        } else {
-            let rows = text
-                .split('\n')
-                .map(|line| line.chars().count().max(1).div_ceil(72))
-                .sum::<usize>()
-                .clamp(2, 24);
-            px(size * 1.52 * rows as f32 + 10.)
-        };
-        let editor = Editor::new(&edit.input).text_size(px(size)).h(height);
+        let paper = self.mode == ViewMode::Preview;
+        let width = self.page_width.unwrap_or_else(|| {
+            window
+                .viewport_size()
+                .width
+                .min(px(if paper { 840. } else { 930. } * self.zoom))
+        });
+        let layout = InlineLayout::new(
+            visual,
+            self.zoom,
+            &text,
+            window,
+            cx,
+            (width - px(if paper { 128. } else { 60. })).max(px(24.)),
+        );
+        let height = layout.height() + px(2.);
         div()
             .id("active-document-block")
-            .v_flex()
-            .gap_1()
+            .relative()
             .w_full()
+            .h(height)
+            .font_family("Georgia")
+            .text_size(layout.size)
+            .line_height(relative(1.5))
+            .when(
+                visual.is_some_and(|visual| visual.heading.is_some()),
+                |editor| editor.font_weight(FontWeight::BOLD),
+            )
             .key_context("DocumentBlock")
             .on_action(
                 cx.listener(|this, _: &FinishBlock, window, cx| this.finish_edit(window, cx)),
             )
-            .when(visual.is_none(), |pane| {
-                pane.border_l_2().border_color(accent).pl_2()
-            })
-            .child(editor.when(visual.is_some(), |editor| {
-                editor
-                    .appearance(false)
-                    .bordered(false)
-                    .font_family("Georgia")
-                    .when(
-                        visual.is_some_and(|visual| visual.heading.is_some()),
-                        |editor| editor.font_weight(FontWeight::BOLD),
-                    )
-            }))
-            .when(visual.is_none(), |pane| {
-                pane.child(
-                    div().h_flex().justify_end().child(
-                        Button::new("finish-block")
-                            .label(tr(cx, "Done"))
-                            .ghost()
-                            .compact()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.finish_edit(window, cx)),
-                            ),
-                    ),
-                )
-            })
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(-gutter)
+                    .right_0()
+                    .child(BareEditor::new(&edit.input)),
+            )
             .into_any_element()
     }
 
@@ -420,14 +451,28 @@ impl DocumentView {
         let expected = source.clone();
         let task_path = path.to_owned();
         let offset = range.start;
-        let markdown = TextView::new(&self.rendered[index])
+        let (rendered, mapping) = &self.rendered[index];
+        let mapping = mapping.clone();
+        let scroll = self.scroll.clone();
+        let markdown = TextView::new(rendered)
+            .inline_code_style(preview::inline_code_style(cx))
             .markdown_extensions(preview::extensions(state.clone(), self.platform.clone()))
             .selectable(true)
+            .on_reveal(move |bounds, window, _| {
+                let viewport = scroll.bounds();
+                if bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom() {
+                    let mut offset = scroll.offset();
+                    offset.y += viewport.top() + viewport.size.height * 0.35 - bounds.top();
+                    offset.y = offset.y.min(px(0.));
+                    scroll.set_offset(offset);
+                    window.refresh();
+                }
+            })
             .on_link_click(move |url, _, _, cx| {
                 state.update(cx, |state, cx| state.open_link(url, cx));
             })
             .on_task_toggle(move |event, window, cx| {
-                let marker = event.marker_range();
+                let marker = mapping.original(event.marker_range());
                 let marker = offset + marker.start..offset + marker.end;
                 if let Some(replacement) =
                     task_replacement(&expected, marker.clone(), event.checked())
@@ -444,37 +489,104 @@ impl DocumentView {
                     );
                 }
             });
-        let click_range = range.clone();
-        let visual = self.mode == ViewMode::Preview;
-        let edit = Button::new(("edit-block", index))
-            .icon(IconName::Pencil)
-            .ghost()
-            .compact()
-            .accessibility_label(tr(cx, "Edit block"))
-            .tooltip(tr(cx, "Edit block"))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.begin_edit(range.clone(), false, window, cx)
-            }));
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+        let measured = bounds.clone();
         div()
             .id(("document-block", index))
-            .h_flex()
-            .items_start()
-            .gap_1()
             .w_full()
-            .child(
-                div()
-                    .id("content")
-                    .flex_1()
-                    .min_w(px(0.))
-                    .child(markdown)
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        if visual || event.click_count() == 2 {
-                            this.begin_edit(click_range.clone(), false, window, cx);
-                        }
-                    })),
-            )
-            .when(!visual, |block| block.child(edit))
+            .min_w(px(0.))
+            .child(markdown)
+            .on_prepaint(move |area, _, _| measured.set(Some(area)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                let click = bounds
+                    .get()
+                    .map(|area| (event.position() - area.origin, area.size.width));
+                this.begin_edit(
+                    range.clone(),
+                    false,
+                    click,
+                    event.click_count() == 2,
+                    window,
+                    cx,
+                );
+            }))
             .into_any_element()
+    }
+}
+
+struct InlineLayout {
+    lines: Vec<WrappedLine>,
+    size: Pixels,
+    line_height: Pixels,
+    text_len: usize,
+}
+
+impl InlineLayout {
+    fn new(
+        projection: Option<&Projection>,
+        zoom: f32,
+        text: &str,
+        window: &Window,
+        cx: &App,
+        width: Pixels,
+    ) -> Self {
+        let heading = projection.and_then(|projection| projection.heading);
+        let size = px(zoom
+            * match heading {
+                Some(1) => 32.,
+                Some(2) => 26.,
+                Some(3) => 22.,
+                _ => 18.,
+            });
+        let runs = [TextRun {
+            len: text.len(),
+            font: Font {
+                weight: if heading.is_some() {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                },
+                ..font("Georgia")
+            },
+            color: Theme::global(cx).foreground,
+            ..Default::default()
+        }];
+        let lines = window
+            .text_system()
+            .shape_text(text.to_owned().into(), size, &runs, Some(width), None)
+            .map(|lines| lines.into_iter().collect())
+            .unwrap_or_default();
+        Self {
+            lines,
+            size,
+            line_height: (size * 1.5).ceil(),
+            text_len: text.len(),
+        }
+    }
+
+    fn height(&self) -> Pixels {
+        self.lines
+            .iter()
+            .map(|line| line.size(self.line_height).height)
+            .fold(px(0.), |height, line| height + line)
+            .max(self.line_height)
+    }
+
+    fn closest_offset(&self, mut position: Point<Pixels>) -> usize {
+        position.y = position.y.max(px(0.));
+        let mut offset = 0;
+        for line in &self.lines {
+            let height = line.size(self.line_height).height;
+            if position.y < height {
+                let index = line
+                    .closest_index_for_position(position, self.line_height)
+                    .unwrap_or_else(|index| index);
+                return (offset + index).min(self.text_len);
+            }
+            offset += line.len() + 1;
+            position.y -= height;
+        }
+        self.text_len
     }
 }
 
@@ -510,14 +622,48 @@ impl Render for DocumentView {
                     {
                         return self.rendered[index].clone();
                     }
-                    let markdown = format!("{text}{references}");
-                    cx.new(|cx| TextViewState::markdown(&markdown, cx))
+                    let mapping =
+                        Arc::new(preview::RenderSource::new(&format!("{text}{references}")));
+                    (
+                        cx.new(|cx| TextViewState::markdown(&mapping.markdown, cx)),
+                        mapping,
+                    )
                 })
                 .collect();
             self.blocks = blocks;
             self.references = references;
             self.parsed_source = source.clone();
             self.parsed_path = path.clone();
+        }
+
+        if let Some((target, range)) = self.find_target.take() {
+            if path.as_deref() == Some(target.as_str()) {
+                if let Some(index) = self
+                    .blocks
+                    .iter()
+                    .position(|block| block.contains(&range.start))
+                {
+                    let block = &self.blocks[index];
+                    let (rendered, mapping) = &self.rendered[index];
+                    let range = mapping.rendered(
+                        range.start - block.start..range.end.min(block.end) - block.start,
+                    );
+                    let rendered = rendered.clone();
+                    self.find_highlight = Some(rendered.clone());
+                    let color = Theme::global(cx).accent.opacity(0.35);
+                    window.defer(cx, move |_, cx| {
+                        rendered.update(cx, |text, cx| {
+                            if let Some(range) = text.rendered_text().range_for_source(range) {
+                                let _ = text.set_range_highlights(
+                                    [RangeHighlight::new(range.clone(), color)],
+                                    cx,
+                                );
+                                let _ = text.reveal_range(range, cx);
+                            }
+                        });
+                    });
+                }
+            }
         }
 
         let theme = Theme::global(cx);
@@ -540,22 +686,22 @@ impl Render for DocumentView {
                     .border_1()
                     .border_color(border)
                     .bg(background)
-                    .on_prepaint(move |bounds, window, cx| {
-                        let width = bounds.size.width;
-                        if observed_width != Some(width) {
-                            let owner = owner.clone();
-                            window.defer(cx, move |_, cx| {
-                                if let Some(owner) = owner.upgrade() {
-                                    owner.update(cx, |view, cx| {
-                                        if view.page_width != Some(width) {
-                                            view.page_width = Some(width);
-                                            cx.notify();
-                                        }
-                                    });
+            })
+            .on_prepaint(move |bounds, window, cx| {
+                let width = bounds.size.width;
+                if observed_width != Some(width) {
+                    let owner = owner.clone();
+                    window.defer(cx, move |_, cx| {
+                        if let Some(owner) = owner.upgrade() {
+                            owner.update(cx, |view, cx| {
+                                if view.page_width != Some(width) {
+                                    view.page_width = Some(width);
+                                    cx.notify();
                                 }
                             });
                         }
-                    })
+                    });
+                }
             });
         if let Some(path) = &path {
             // Keep the edited span as one block even when typing adds blank lines or headings.
@@ -580,33 +726,23 @@ impl Render for DocumentView {
                 if !inserted {
                     page = page.child(self.render_editor(edit, window, cx));
                 }
-            } else {
-                let end = source.len();
-                if paper {
-                    page = page.child(
-                        div()
-                            .id("blank-paragraph")
-                            .flex_1()
-                            .min_h(px(40.))
-                            .cursor_text()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.begin_edit(end..end, true, window, cx)
-                            })),
-                    );
-                } else {
-                    page = page.child(
-                        div().pt_3().child(
-                            Button::new("add-paragraph")
-                                .icon(IconName::Plus)
-                                .label(tr(cx, "Add paragraph"))
-                                .ghost()
-                                .compact()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.begin_edit(end..end, true, window, cx)
-                                })),
-                        ),
-                    );
-                }
+            }
+            let end = source.len();
+            if self
+                .active
+                .as_ref()
+                .is_none_or(|edit| !edit.range.is_empty())
+            {
+                page = page.child(
+                    div()
+                        .id("blank-paragraph")
+                        .flex_1()
+                        .min_h(px(40.))
+                        .cursor_text()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_edit(end..end, true, None, true, window, cx)
+                        })),
+                );
             }
         } else {
             page = page.child(Label::new(tr(
@@ -618,6 +754,7 @@ impl Render for DocumentView {
             .id("document-scroll")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .when(paper, |scroll| scroll.bg(desk))
             .child(
                 div()
@@ -634,7 +771,7 @@ fn set_decorations(collection: &TextDecorationCollection, projection: &Projectio
     let link_color = Theme::global(cx).link;
     collection.set(
         projection
-            .decorations(link_color)
+            .decorations(link_color, preview::inline_code_tint(cx))
             .map(|(range, style)| TextDecoration::new(range, style))
             .collect(),
         cx,

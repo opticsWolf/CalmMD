@@ -3,7 +3,6 @@
 use calmmd_core::{
     core::{
         autosave::{create_app_autosave, AppAutosave},
-        dto::WorkspaceSnapshotDto,
         history::{app_history, AppHistory, AppHistoryStore},
         session::{app_store, SessionStore},
         workspace::WorkspaceRegistry,
@@ -59,7 +58,10 @@ impl ShellWindows {
 
     #[allow(dead_code)]
     pub fn remove(&self, label: &str) {
-        self.inner.lock().unwrap().retain(|window| window.label != label);
+        self.inner
+            .lock()
+            .unwrap()
+            .retain(|window| window.label != label);
     }
 
     #[allow(dead_code)]
@@ -104,14 +106,51 @@ pub struct Services {
     pub session: SessionStore<AppHistoryStore>,
     pub history: AppHistory,
     pub mcp: Arc<McpManager>,
+    runtime: tokio::runtime::Runtime,
+    runtime_handle: tokio::runtime::Handle,
+    #[cfg(feature = "okfgraph-library")]
+    library: Mutex<Option<Arc<calmmd_core::core::library::Library>>>,
 }
 
 impl Services {
+    pub fn runtime_handle(&self) -> &tokio::runtime::Handle {
+        &self.runtime_handle
+    }
+
+    pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    #[cfg(feature = "okfgraph-library")]
+    pub fn library(&self) -> Result<Arc<calmmd_core::core::library::Library>, String> {
+        use calmmd_core::core::library::Library;
+        let mut library = self
+            .library
+            .lock()
+            .map_err(|_| "The library is unavailable.")?;
+        if let Some(existing) = library.as_ref() {
+            return Ok(existing.clone());
+        }
+        let opened = Arc::new(Library::open(
+            &self.context.data_dir().join("library.lbug"),
+        )?);
+        *library = Some(opened.clone());
+        self.mcp.set_library(opened.clone());
+        Ok(opened)
+    }
+
     pub async fn start_mcp(&self) -> Result<McpStatus, String> {
+        #[cfg(feature = "okfgraph-library")]
+        self.library()?;
         self.mcp.start().await
     }
 
     pub fn new(data_dir: std::path::PathBuf) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Tokio runtime for CalmMD services");
+        let runtime_handle = runtime.handle().clone();
         let (tx, events) = mpsc::unbounded_channel();
         let windows = Arc::new(ShellWindows::default());
         windows.register("main");
@@ -128,30 +167,10 @@ impl Services {
         let session_store = app_store(&context);
         let history = app_history(&context);
 
-        // Restore the last folder and active note so MCP sees the same live state as the shell.
-        let restored = session_store
-            .session("session")
-            .or_else(|_| session_store.session("main"))
-            .unwrap_or(None);
-        if let Some(session) = restored {
-            if let Some(root) = session.root.filter(|root| std::path::Path::new(root).is_dir()) {
-                let active = session
-                    .tabs
-                    .get(session.active)
-                    .and_then(|tab| tab.path.clone());
-                let _ = workspace.sync(
-                    "main",
-                    WorkspaceSnapshotDto {
-                        root: Some(root),
-                        documents: Vec::new(),
-                        active_document: active,
-                    },
-                );
-            }
-        }
-
         let mcp = McpManager::new(context.clone(), workspace.clone());
         Self {
+            #[cfg(feature = "okfgraph-library")]
+            library: Mutex::new(None),
             mcp: mcp.clone(),
             workspace,
             autosave,
@@ -162,6 +181,8 @@ impl Services {
             event_sender: tx,
             windows,
             claims,
+            runtime,
+            runtime_handle,
         }
     }
 }
@@ -172,7 +193,10 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir() -> std::path::PathBuf {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         std::env::temp_dir().join(format!("calmmd-gpui-editor-gate-{stamp}"))
     }
 
@@ -181,17 +205,27 @@ mod tests {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let services = Services::new(dir.clone());
-        services.workspace.sync("main", calmmd_core::core::dto::WorkspaceSnapshotDto {
-            root: Some(dir.to_string_lossy().into_owned()),
-            documents: Vec::new(),
-            active_document: None,
-        }).unwrap();
+        services
+            .workspace
+            .sync(
+                "main",
+                calmmd_core::core::dto::WorkspaceSnapshotDto {
+                    root: Some(dir.to_string_lossy().into_owned()),
+                    documents: Vec::new(),
+                    active_document: None,
+                },
+            )
+            .unwrap();
 
         let created = services
             .workspace
             .create_document("main", None, "gate.md", Some("one\n"))
             .unwrap();
-        let path = created.get("path").and_then(Value::as_str).unwrap().to_owned();
+        let path = created
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned();
 
         services
             .workspace
@@ -202,13 +236,19 @@ mod tests {
         let redone = services.workspace.redo_document("main", &path).unwrap();
         assert_eq!(redone.get("text").and_then(Value::as_str), Some("two\n"));
 
-        services.history.save(&path, "two\n", Some("editor gate")).unwrap();
+        services
+            .history
+            .save(&path, "two\n", Some("editor gate"))
+            .unwrap();
         assert!(!services.history.list(&path).unwrap().is_empty());
 
         let misspelled = calmmd_core::core::spell::check_text(&services.context, "recieve", None)
             .unwrap()
             .unwrap_or_default();
-        assert!(!misspelled.is_empty(), "bundled dictionary should flag recieve");
+        assert!(
+            !misspelled.is_empty(),
+            "bundled dictionary should flag recieve"
+        );
 
         let _ = std::fs::remove_dir_all(created.get("path").and_then(Value::as_str).unwrap());
     }

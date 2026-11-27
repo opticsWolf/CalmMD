@@ -1,16 +1,15 @@
 use crate::locale::tr;
 use gpui_kit::{
-    App, Focusable as _, SharedString, Window,
     component::{
-        WindowExt as _,
         button::Button,
         dialog::{Cancel, Confirm},
         input::{Input, InputState},
         label::Label,
+        WindowExt as _,
     },
     div,
     prelude::*,
-    px,
+    px, App, Focusable as _, SharedString, Window,
 };
 
 /// A text prompt with inline validation. Cancel leaves the document unchanged.

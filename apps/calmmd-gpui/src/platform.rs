@@ -2,7 +2,11 @@
 
 use crate::locale::translate;
 use gpui_kit::{App, ClipboardItem, Window};
-use std::{future::Future, path::{Path, PathBuf}, pin::Pin};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+};
 
 type FolderPicker = Pin<Box<dyn Future<Output = Option<PathBuf>>>>;
 
@@ -11,8 +15,14 @@ type FolderPicker = Pin<Box<dyn Future<Output = Option<PathBuf>>>>;
 pub trait Platform: Send + Sync {
     fn open_folder(&self, parent: &Window, current: Option<&Path>) -> FolderPicker;
     fn open_file(&self) -> Option<PathBuf>;
-    fn open_image(&self) -> Option<PathBuf> { None }
+    fn open_library_backup(&self) -> Option<PathBuf> {
+        None
+    }
+    fn open_image(&self) -> Option<PathBuf> {
+        None
+    }
     fn save_file(&self, default_name: &str) -> Option<PathBuf>;
+    fn open_original(&self, path: &Path) -> Result<(), String>;
     fn reveal(&self, path: &Path) -> Result<(), String>;
     fn open_url(&self, url: &str, cx: &mut App);
     fn copy(&self, text: &str, cx: &mut App);
@@ -35,13 +45,38 @@ impl Platform for NativePlatform {
     }
 
     fn open_file(&self) -> Option<PathBuf> {
-        rfd::FileDialog::new().set_title(translate("Open a document")).add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "mdx", "txt"]).pick_file()
+        rfd::FileDialog::new()
+            .set_title(translate("Open a document"))
+            .add_filter(
+                translate("Supported documents"),
+                &[
+                    "md", "markdown", "mdown", "mkd", "mdx", "txt", "pdf", "docx", "pptx", "xls",
+                    "xlsx", "xlsb", "ods",
+                ],
+            )
+            .add_filter(
+                "Markdown",
+                &["md", "markdown", "mdown", "mkd", "mdx", "txt"],
+            )
+            .pick_file()
+    }
+
+    fn open_library_backup(&self) -> Option<PathBuf> {
+        rfd::FileDialog::new()
+            .set_title(translate("Restore library backup"))
+            .add_filter("CalmMD library backup", &["json"])
+            .pick_file()
     }
 
     fn open_image(&self) -> Option<PathBuf> {
         rfd::FileDialog::new()
             .set_title(translate("Select an image"))
-            .add_filter(translate("Image"), &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif"])
+            .add_filter(
+                translate("Image"),
+                &[
+                    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif",
+                ],
+            )
             .pick_file()
     }
 
@@ -50,6 +85,54 @@ impl Platform for NativePlatform {
             .set_title(translate("Save file"))
             .set_file_name(default_name)
             .save_file()
+    }
+
+    fn open_original(&self, path: &Path) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            use std::ptr::{null, null_mut};
+            use windows_sys::Win32::UI::{
+                Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
+            };
+
+            // Convert canonical Windows paths to the form expected by the shell.
+            let path = path.to_str().ok_or("Invalid original file path.")?;
+            let path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{unc}")
+            } else {
+                path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+            };
+            let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            // SAFETY: The path is NUL-terminated and lives through the call.
+            let result = unsafe {
+                ShellExecuteW(
+                    null_mut(),
+                    null(),
+                    wide.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            } as isize;
+            if result <= 32 {
+                return Err(format!(
+                    "Windows could not open the original file ({result})."
+                ));
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let command = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            std::process::Command::new(command)
+                .arg(path)
+                .spawn()
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     fn reveal(&self, path: &Path) -> Result<(), String> {
@@ -108,10 +191,16 @@ impl Platform for MemoryPlatform {
         Box::pin(async { None })
     }
 
-    fn open_file(&self) -> Option<PathBuf> { None }
+    fn open_file(&self) -> Option<PathBuf> {
+        None
+    }
 
     fn save_file(&self, _default_name: &str) -> Option<PathBuf> {
         None
+    }
+
+    fn open_original(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
     }
 
     fn reveal(&self, _path: &Path) -> Result<(), String> {

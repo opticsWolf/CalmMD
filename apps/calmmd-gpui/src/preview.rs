@@ -5,21 +5,24 @@
 //! native plugins instead of injected HTML/JavaScript.
 
 mod diagram_render;
+pub(crate) mod math;
+pub(crate) mod marks;
+pub(crate) use marks::RenderSource;
 
 use crate::locale::tr;
 use crate::{platform::Platform, state::WorkspaceState};
 use gpui_kit::{
+    base::StyledExt,
     component::{
         button::Button,
-        theme::Theme,
         label::Label,
         text::{
-            MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
-            TextView, markdown_ast,
+            markdown_ast, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
+            TextView,
         },
+        theme::Theme,
     },
-    base::StyledExt,
-    Entity, IntoElement, ParentElement, SharedString, Styled, Window, px,
+    px, Entity, IntoElement, ParentElement, SharedString, Styled, Window,
 };
 use std::sync::Arc;
 
@@ -37,13 +40,21 @@ fn is_page_break(source: Option<&str>) -> bool {
 
 fn embed_kind(url: &str) -> Option<&'static str> {
     let lower = url.to_ascii_lowercase();
-    if lower.contains("youtu.be/") || lower.contains("youtube.com/") || lower.contains("youtube-nocookie.com/") {
+    if lower.contains("youtu.be/")
+        || lower.contains("youtube.com/")
+        || lower.contains("youtube-nocookie.com/")
+    {
         Some("youtube")
     } else if lower.contains("vimeo.com/") || lower.contains("player.vimeo.com/") {
         Some("vimeo")
     } else if [".mp4", ".webm", ".m4v", ".mov", ".ogv", ".ogg"]
         .iter()
-        .any(|ext| lower.split('?').next().is_some_and(|path| path.ends_with(ext)))
+        .any(|ext| {
+            lower
+                .split('?')
+                .next()
+                .is_some_and(|path| path.ends_with(ext))
+        })
     {
         Some("video")
     } else {
@@ -60,75 +71,6 @@ fn embed_page_url(url: &str) -> String {
     }
 }
 
-const SUPERSCRIPTS: &[(&str, &str)] = &[
-    ("0", "⁰"), ("1", "¹"), ("2", "²"), ("3", "³"), ("4", "⁴"),
-    ("5", "⁵"), ("6", "⁶"), ("7", "⁷"), ("8", "⁸"), ("9", "⁹"),
-];
-const SUBSCRIPTS: &[(&str, &str)] = &[
-    ("0", "₀"), ("1", "₁"), ("2", "₂"), ("3", "₃"), ("4", "₄"),
-    ("5", "₅"), ("6", "₆"), ("7", "₇"), ("8", "₈"), ("9", "₉"),
-];
-
-/// A deliberately small MathML-free rendering: enough for reading simple
-/// note equations natively while keeping the source selectable and portable.
-fn readable_math(source: &str) -> String {
-    let mut out = source
-        .replace("\\alpha", "α")
-        .replace("\\beta", "β")
-        .replace("\\gamma", "γ")
-        .replace("\\pi", "π")
-        .replace("\\sum", "Σ")
-        .replace("\\sqrt", "√")
-        .replace("\\times", "×")
-        .replace("\\rightarrow", "→");
-    for (digit, glyph) in SUPERSCRIPTS {
-        out = out.replace(&format!("^{digit}"), glyph);
-    }
-    for (digit, glyph) in SUBSCRIPTS {
-        out = out.replace(&format!("_{digit}"), glyph);
-    }
-    out.replace("\\(", "").replace("\\)", "")
-}
-
-struct MathPlugin;
-
-impl MarkdownPlugin for MathPlugin {
-    fn name(&self) -> &str {
-        "calmmd-math"
-    }
-
-    fn parse(&self, node: &markdown_ast::Node, _cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
-        match node {
-            markdown_ast::Node::InlineMath(math) => {
-                let readable = readable_math(&math.value);
-                Some(
-                    MarkdownNode::new(self.name(), readable.clone())
-                        .text(readable)
-                        .markdown(format!("${}$", math.value)),
-                )
-            }
-            markdown_ast::Node::Math(math) => {
-                let readable = readable_math(&math.value);
-                Some(
-                    MarkdownNode::new(self.name(), readable.clone())
-                        .text(readable)
-                        .markdown(format!("$$\n{}\n$$", math.value)),
-                )
-            }
-            _ => None,
-        }
-    }
-
-    fn render(&self, node: &MarkdownNode, _window: &mut Window, _cx: &mut gpui_kit::App) -> impl IntoElement {
-        let readable = node.data::<String>().cloned().unwrap_or_default();
-        gpui_kit::div()
-            .px(px(4.0))
-            .rounded_md()
-            .bg(gpui_kit::rgb(0xe8a23b))
-            .child(Label::new(readable))
-    }
-}
-
 struct MermaidPlugin;
 
 impl MarkdownPlugin for MermaidPlugin {
@@ -140,8 +82,14 @@ impl MarkdownPlugin for MermaidPlugin {
         "calmmd-mermaid"
     }
 
-    fn parse(&self, node: &markdown_ast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
-        let markdown_ast::Node::Code(code) = node else { return None };
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Code(code) = node else {
+            return None;
+        };
         if code.lang.as_deref()?.eq_ignore_ascii_case("mermaid") {
             Some(
                 MarkdownNode::new(self.name(), code.value.clone())
@@ -153,7 +101,12 @@ impl MarkdownPlugin for MermaidPlugin {
         }
     }
 
-    fn render(&self, node: &MarkdownNode, _window: &mut Window, cx: &mut gpui_kit::App) -> impl IntoElement {
+    fn render(
+        &self,
+        node: &MarkdownNode,
+        _window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> impl IntoElement {
         let source = node.data::<String>().cloned().unwrap_or_default();
         let id = gpui_kit::SharedString::from(format!("mermaid-preview:{:?}", node.source_range()));
         if let Some(graph) = crate::diagrams::Graph::parse(&source) {
@@ -161,9 +114,13 @@ impl MarkdownPlugin for MermaidPlugin {
                 return rendered;
             }
         }
-        gpui_kit::div().v_flex().gap_1().p_2()
+        gpui_kit::div()
+            .v_flex()
+            .gap_1()
+            .p_2()
             .child(Label::new(tr(cx, "Mermaid source for this diagram")))
-            .child(Label::new(source)).into_any_element()
+            .child(Label::new(source))
+            .into_any_element()
     }
 }
 
@@ -176,10 +133,20 @@ impl MarkdownPlugin for EmbedPlugin {
         "calmmd-embed"
     }
 
-    fn parse(&self, node: &markdown_ast::Node, _cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
-        let markdown_ast::Node::Image(image) = node else { return None };
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        _cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Image(image) = node else {
+            return None;
+        };
         embed_kind(&image.url)?;
-        let label = if image.alt.is_empty() { "Video".to_owned() } else { image.alt.clone() };
+        let label = if image.alt.is_empty() {
+            "Video".to_owned()
+        } else {
+            image.alt.clone()
+        };
         Some(
             MarkdownNode::new(self.name(), (image.url.clone(), label.clone()))
                 .text(label)
@@ -187,7 +154,12 @@ impl MarkdownPlugin for EmbedPlugin {
         )
     }
 
-    fn render(&self, node: &MarkdownNode, _window: &mut Window, cx: &mut gpui_kit::App) -> impl IntoElement {
+    fn render(
+        &self,
+        node: &MarkdownNode,
+        _window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> impl IntoElement {
         let (url, label) = node
             .data::<(String, String)>()
             .cloned()
@@ -210,7 +182,11 @@ impl MarkdownPlugin for PageBreakPlugin {
         "calmmd-page-break"
     }
 
-    fn parse(&self, node: &markdown_ast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
         if !matches!(node, markdown_ast::Node::ThematicBreak(_)) {
             return None;
         }
@@ -220,14 +196,29 @@ impl MarkdownPlugin for PageBreakPlugin {
         Some(MarkdownNode::new(self.name(), ()).text("Page break"))
     }
 
-    fn render(&self, _node: &MarkdownNode, _window: &mut Window, cx: &mut gpui_kit::App) -> impl IntoElement {
+    fn render(
+        &self,
+        _node: &MarkdownNode,
+        _window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> impl IntoElement {
         gpui_kit::div()
             .h_flex()
             .items_center()
             .gap(px(6.0))
-            .child(gpui_kit::div().h(px(1.0)).flex_1().bg(gpui_kit::rgb(0x8c909a)))
+            .child(
+                gpui_kit::div()
+                    .h(px(1.0))
+                    .flex_1()
+                    .bg(gpui_kit::rgb(0x8c909a)),
+            )
             .child(Label::new(tr(cx, "page break")))
-            .child(gpui_kit::div().h(px(1.0)).flex_1().bg(gpui_kit::rgb(0x8c909a)))
+            .child(
+                gpui_kit::div()
+                    .h(px(1.0))
+                    .flex_1()
+                    .bg(gpui_kit::rgb(0x8c909a)),
+            )
     }
 }
 
@@ -240,8 +231,14 @@ impl MarkdownPlugin for WikiLinkPlugin {
         "calmmd-wiki-link"
     }
 
-    fn parse(&self, node: &markdown_ast::Node, _cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
-        let markdown_ast::Node::Text(text) = node else { return None };
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        _cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Text(text) = node else {
+            return None;
+        };
         let value = text.value.trim();
         let inner = value.strip_prefix("[[")?.strip_suffix("]]")?;
         if inner.is_empty() {
@@ -254,7 +251,12 @@ impl MarkdownPlugin for WikiLinkPlugin {
         )
     }
 
-    fn render(&self, node: &MarkdownNode, _window: &mut Window, _cx: &mut gpui_kit::App) -> impl IntoElement {
+    fn render(
+        &self,
+        node: &MarkdownNode,
+        _window: &mut Window,
+        _cx: &mut gpui_kit::App,
+    ) -> impl IntoElement {
         let target = node.data::<String>().cloned().unwrap_or_default();
         let state = self.state.clone();
         Button::new(SharedString::from(format!("wiki:{target}")))
@@ -278,8 +280,14 @@ impl MarkdownPlugin for FrontmatterCard {
         true
     }
 
-    fn parse(&self, node: &markdown_ast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
-        let markdown_ast::Node::Yaml(yaml) = node else { return None };
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Yaml(yaml) = node else {
+            return None;
+        };
         let source = cx.node_source(node).unwrap_or(&yaml.value).trim();
         Some(
             MarkdownNode::new(self.name(), source.to_owned())
@@ -288,7 +296,12 @@ impl MarkdownPlugin for FrontmatterCard {
         )
     }
 
-    fn render(&self, node: &MarkdownNode, _window: &mut Window, cx: &mut gpui_kit::App) -> impl IntoElement {
+    fn render(
+        &self,
+        node: &MarkdownNode,
+        _window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> impl IntoElement {
         let text = node.data::<String>().cloned().unwrap_or_default();
         let theme = Theme::global(cx);
         gpui_kit::div()
@@ -307,11 +320,10 @@ pub fn extensions(
     state: Entity<WorkspaceState>,
     platform: Arc<dyn Platform>,
 ) -> MarkdownExtensions {
-    let mut extensions = MarkdownExtensions::default()
-        .frontmatter()
-        .raw_html(false)
+    let mut extensions = marks::render_extensions()
         .plugin(FrontmatterCard)
-        .plugin(MathPlugin)
+        .plugin(math::BlockMath)
+        .plugin(math::InlineMath)
         .plugin(MermaidPlugin)
         .plugin(EmbedPlugin { platform })
         .plugin(PageBreakPlugin)
@@ -332,11 +344,23 @@ pub fn extensions(
                 .rounded_md()
                 .border_l_2()
                 .border_color(color)
-                .bg(gpui_kit::rgb(0xf5f6f8))
+                .bg(Theme::global(cx).muted)
                 .child(Label::new(tr(cx, &name.to_uppercase()).to_owned()))
         });
     }
     extensions
+}
+
+pub(crate) fn inline_code_tint(cx: &gpui_kit::App) -> gpui_kit::Hsla {
+    Theme::global(cx).accent.opacity(0.12)
+}
+
+pub(crate) fn inline_code_style(cx: &gpui_kit::App) -> gpui_kit::StyleRefinement {
+    gpui_kit::StyleRefinement::default()
+        .bg(inline_code_tint(cx))
+        .px(px(2.))
+        .py(px(0.))
+        .rounded_sm()
 }
 
 /// Renders a note with native GPUI elements and no browser HTML parsing.
@@ -344,8 +368,9 @@ pub fn view(
     text: &str,
     state: Entity<WorkspaceState>,
     platform: Arc<dyn Platform>,
+    cx: &gpui_kit::App,
 ) -> TextView {
-    view_with_id("calmmd-preview", text, state, platform)
+    view_with_id("calmmd-preview", text, state, platform, cx)
 }
 
 pub fn view_with_id(
@@ -353,8 +378,10 @@ pub fn view_with_id(
     text: &str,
     state: Entity<WorkspaceState>,
     platform: Arc<dyn Platform>,
+    cx: &gpui_kit::App,
 ) -> TextView {
-    TextView::markdown(id, text.to_owned())
+    TextView::markdown(id, RenderSource::new(text).markdown)
+        .inline_code_style(inline_code_style(cx))
         .markdown_extensions(extensions(state, platform))
         .selectable(true)
 }
@@ -379,9 +406,4 @@ mod tests {
         assert_eq!(embed_kind("https://example.com/note.md"), None);
     }
 
-    #[test]
-    fn renders_simple_math_readably() {
-        assert_eq!(readable_math("x^2"), "x²");
-        assert_eq!(readable_math("a_1 + \\alpha"), "a₁ + α");
-    }
 }

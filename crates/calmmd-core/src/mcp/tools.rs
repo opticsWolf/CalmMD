@@ -1,4 +1,4 @@
-use super::bridge::{McpBridge, TargetArgs};
+use super::{bridge::{McpBridge, TargetArgs}, LibraryProvider};
 use crate::core::{paths::basename, workspace::WorkspaceRegistry};
 use rmcp::{
     handler::server::{
@@ -64,7 +64,12 @@ CalmMD's defaults and a 'cover' object enables a cover page. PDF export needs a 
 engine: if that fails, report it and offer HTML.
 
 Destructive actions: calmmd_trash_document requires confirm: true and explicit user agreement. \
-Read-only resources are calmmd://status, calmmd://windows, calmmd://document/{path} and \
+The OKFGraph library is the database-backed note store. Call calmmd_library_list to discover its \
+libraryId and stable note ids, calmmd_library_read to fetch current Markdown and revision, and \
+calmmd_library_write to replace text with that expected revision. Writes use compare-and-swap; \
+re-read and reconcile after a conflict. Use calmmd_library_create to create a database note. \
+Read-only resources include calmmd://library and calmmd://library/note/{noteId}. Existing \
+resources are calmmd://status, calmmd://windows, calmmd://document/{path} and \
 calmmd://folder/{path}; resources cannot edit, and there is no folder-trash tool.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -255,10 +260,42 @@ pub struct ExportArgs {
     pub target: TargetArgs,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryNoteArgs {
+    /// libraryId returned by calmmd_library_list.
+    pub library_id: String,
+    /// Stable note id returned by calmmd_library_list.
+    pub note_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryCreateArgs {
+    /// libraryId returned by calmmd_library_list.
+    pub library_id: String,
+    /// New note name, with or without a .md suffix.
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryWriteArgs {
+    /// libraryId returned by calmmd_library_list.
+    pub library_id: String,
+    /// Stable note id returned by calmmd_library_list.
+    pub note_id: String,
+    /// Revision observed by the last read; prevents lost updates.
+    pub expected_revision: i64,
+    /// Complete replacement Markdown.
+    pub markdown: String,
+}
+
 #[derive(Clone)]
 pub struct CalmMdTools {
     bridge: Arc<McpBridge>,
     workspace: Arc<WorkspaceRegistry>,
+    library: LibraryProvider,
     #[allow(dead_code)] // kept alive by #[tool_router]
     tool_router: ToolRouter<Self>,
     #[allow(dead_code)] // kept alive by #[prompt_router]
@@ -266,10 +303,11 @@ pub struct CalmMdTools {
 }
 
 impl CalmMdTools {
-    pub fn new(bridge: Arc<McpBridge>, workspace: Arc<WorkspaceRegistry>) -> Self {
+    pub fn new(bridge: Arc<McpBridge>, workspace: Arc<WorkspaceRegistry>, library: LibraryProvider) -> Self {
         Self {
             bridge,
             workspace,
+            library,
             tool_router: Self::tool_router(),
             prompt_router: Self::prompt_router(),
         }
@@ -363,6 +401,38 @@ impl CalmMdTools {
         match self.bridge.windows() {
             Ok(v) => ok(v),
             Err(e) => fail(e),
+        }
+    }
+
+    #[tool(description = "List database-backed OKFGraph notes with stable ids, virtual paths, source mappings and revisions. Save libraryId and note ids for later operations.")]
+    async fn calmmd_library_list(&self) -> Result<CallToolResult, McpError> {
+        match self.library.list() {
+            Ok(value) => ok(value),
+            Err(error) => fail(error),
+        }
+    }
+
+    #[tool(description = "Read current Markdown and revision for a database-backed OKFGraph note.")]
+    async fn calmmd_library_read(&self, Parameters(args): Parameters<LibraryNoteArgs>) -> Result<CallToolResult, McpError> {
+        match self.library.read(&args.library_id, &args.note_id) {
+            Ok(value) => ok(value),
+            Err(error) => fail(error),
+        }
+    }
+
+    #[tool(description = "Create a new database-backed OKFGraph note. Returns its stable id and revision.")]
+    async fn calmmd_library_create(&self, Parameters(args): Parameters<LibraryCreateArgs>) -> Result<CallToolResult, McpError> {
+        match self.library.create(&args.library_id, &args.name) {
+            Ok(value) => ok(value),
+            Err(error) => fail(error),
+        }
+    }
+
+    #[tool(description = "Replace Markdown in a database-backed OKFGraph note using revision-checked compare-and-swap. Read first and pass the observed revision.")]
+    async fn calmmd_library_write(&self, Parameters(args): Parameters<LibraryWriteArgs>) -> Result<CallToolResult, McpError> {
+        match self.library.write(&args.library_id, &args.note_id, args.expected_revision, &args.markdown) {
+            Ok(value) => ok(value),
+            Err(error) => fail(error),
         }
     }
 
@@ -727,6 +797,10 @@ impl ServerHandler for CalmMdTools {
                 .with_title("CalmMD windows")
                 .with_description("Window labels and claimed Space ids as JSON")
                 .with_mime_type("application/json"),
+            Resource::new("calmmd://library", "calmmd-library")
+                .with_title("CalmMD library")
+                .with_description("Database-backed OKFGraph notes and their current revision metadata as JSON")
+                .with_mime_type("application/json"),
         ]))
     }
 
@@ -744,6 +818,10 @@ impl ServerHandler for CalmMdTools {
                 .with_title("CalmMD folder")
                 .with_description("Markdown files inside a folder; percent-encode the path")
                 .with_mime_type("application/json"),
+            ResourceTemplate::new("calmmd://library/note/{noteId}?libraryId={libraryId}", "calmmd-library-note")
+                .with_title("CalmMD library note")
+                .with_description("Current Markdown for a database note; use the libraryId from calmmd_library_list")
+                .with_mime_type("text/markdown"),
         ]))
     }
 
@@ -781,6 +859,28 @@ impl ServerHandler for CalmMdTools {
                     .windows()
                     .map_err(|e| McpError::internal_error(e, None))?;
                 ResourceContents::text(pretty(&value), request.uri).with_mime_type("application/json")
+            }
+            "calmmd://library" => {
+                let value = self.library.list().map_err(|e| McpError::internal_error(e, None))?;
+                ResourceContents::text(pretty(&value), request.uri).with_mime_type("application/json")
+            }
+            path if path.starts_with("calmmd://library/note/") => {
+                let raw = &path["calmmd://library/note/".len()..];
+                let note_id = percent_decode(raw, false)
+                    .map_err(|e| McpError::invalid_params(e, None))?;
+                let library_id = match query.get("libraryId") {
+                    Some(value) => value.clone(),
+                    None => self.library.list()
+                        .map_err(|e| McpError::internal_error(e, None))?
+                        .get("libraryId")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| McpError::internal_error("The library id is unavailable.", None))?
+                        .to_owned(),
+                };
+                let value = self.library.read(&library_id, &note_id)
+                    .map_err(|e| McpError::internal_error(e, None))?;
+                let markdown = value.get("markdown").and_then(Value::as_str).unwrap_or("");
+                ResourceContents::text(markdown.to_owned(), request.uri).with_mime_type("text/markdown")
             }
             path if path.starts_with("calmmd://document/") => {
                 let raw = &path["calmmd://document/".len()..];

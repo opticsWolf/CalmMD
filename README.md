@@ -75,7 +75,61 @@ native GPUI Kit shell with no embedded browser.
 | **Paste** | Formatted text from a web page, Word or Google Docs becomes Markdown (headings, bold, links, lists, tables); Paste as Plain Text (`Ctrl/⌘+Shift+V`) keeps just the text |
 | **Safety** | Autosave with crash-safe atomic writes, drafts for untitled notes, and it never overwrites changes made by other apps |
 
+### OKFGraph Library
+
+Build CalmMD with the `okfgraph-library` feature to try **File → OKFGraph Library**. The
+prototype uses OKFGraph's public Rust API for concept reads and ingestion; virtual paths,
+source mappings, revision metadata, and bookmarks use OKFGraph custom `extra` fields. See the
+[integration plan](docs/OKFGRAPH-INTEGRATION-PLAN.md) for current API limits and remaining work
+for multi-folder watching and graph search.
+
+### Research agent
+
+The optional Research pane connects Rig directly to CalmMD's open folders and the active
+OKFGraph database. Build it with `cargo build -p calmmd-gpui --features research-agent`; this
+feature requires Rust 1.97.1 or later, while the ordinary app build keeps the workspace's Rust
+1.95 minimum. Ollama on the local server is the default provider (`qwen3:8b`); set
+`OLLAMA_API_BASE_URL` or `CALMMD_RESEARCH_MODEL` to use another endpoint or tool-capable model.
+OpenAI is available by switching providers and uses `OPENAI_API_KEY`; `CALMMD_RESEARCH_PROVIDER=openai`
+and `CALMMD_RESEARCH_MODEL` can select it at launch.
+
+The agent can list, search, and read notes in the open folders and OKFGraph. It does not overwrite
+or delete existing documents. **Allow new notes** adds tools that can create new files or database
+notes for that run. **Save to Library** stores the current report in the OKFGraph Inbox. Attachments
+are text-only and bounded; the pane shows whether excerpts go to OpenAI or the configured Ollama
+endpoint. Prompts, recent conversation, attached text, and the excerpts returned by CalmMD tools
+are sent to the selected provider. The agent accesses CalmMD and OKFGraph in-process through their
+Rust APIs; it does not route its own tools through the MCP server. See the
+[research-agent integration plan](docs/RESEARCH-AGENT-INTEGRATION-PLAN.md).
+
+In the GPUI sidebar, **Filesystem** lists configured source folders and supported
+document formats. Select a file or folder and choose **Ingest**, or use its right-click
+menu. Folder ingestion includes supported files in subfolders. **Database** opens
+the stored notes in a virtual tree and keeps the source folder hierarchy under
+**Imports**. The database owns edits to those notes. A sync folder is optional and
+is not needed for ingestion, editing, or searching the database. Re-ingest a source
+explicitly to bring in changes. CalmMD reports conflicts when both copies change.
+
+Markdown and UTF-8 text ingest directly. PDF and Office formats require OKFGraph's
+Bobine add-on. On Windows, set `CALMMD_OKFGRAPH_PDF_PLUGIN` to the compatible
+`okfgraph_pdf.dll` when building to copy it beside the executable. The native loader
+also accepts the runtime environment variable `OKFGRAPH_PDF_PLUGIN`.
+On Windows, feature builds bundle the OpenSSL 3 runtime DLLs beside the executable when
+`OPENSSL_DIR`, `OPENSSL_LIB_DIR`, or the vcpkg environment points to the OpenSSL installation.
+OKFGraph builds also bundle ONNX Runtime 1.31.x from the Python environment selected by
+`CALMMD_OKFGRAPH_VENV` (or `VIRTUAL_ENV`). For example, in PowerShell set
+`$env:CALMMD_OKFGRAPH_VENV='D:\User\Documents\Python\OKFgraph\.venv'` and
+`$env:CALMMD_RESEARCH_AGENT='1'` before `npm run app:package`. The packaged executable selects that
+runtime through Embroider before opening the library. The package includes the CPU runtime DLLs and
+their notices; CUDA acceleration still needs its provider and CUDA dependencies available on the
+machine.
+
 ### Sample workspace
+
+In the GPUI app, **File → Startup Folder** sets the folder CalmMD opens when there is no session
+to restore and you launch without a file or folder. The first-launch setup offers a
+`CalmMD` folder in your system Documents folder. It can also copy the sample notes into the
+folder you choose.
 
 Open [the sample workspace](docs/samples/workspace) with **File → Open Folder** and start with
 [`00-Start-Here.md`](docs/samples/workspace/00-Start-Here.md). It has 15 editable notes with tasks,

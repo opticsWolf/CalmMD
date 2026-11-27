@@ -48,12 +48,9 @@ pub(super) fn register(cx: &mut App, windows: &WindowList) {
         refresh_menus(&language_windows, cx);
         for (handle, view) in entries {
             view.update(cx, |_, cx| cx.notify());
-            let search = view.read(cx).sidebar.read(cx).search.clone();
+            let bar = view.read(cx).search_bar.clone();
             after_window_action(cx, handle, move |window, cx| {
-                let placeholder = tr(cx, "Search notes");
-                search.update(cx, |search, cx| {
-                    search.set_placeholder(placeholder, window, cx)
-                });
+                bar.update(cx, |bar, cx| bar.localize(window, cx));
             });
         }
         cx.refresh_windows();
@@ -409,23 +406,7 @@ fn interface_language(_: Entity<AppView>, window: &mut Window, cx: &mut App) {
 }
 
 fn appearance(_: Entity<AppView>, window: &mut Window, cx: &mut App) {
-    let entries: Vec<Choice> = vec![
-        ("Light".into(), Rc::new(|_, cx| theme::set(cx, false))),
-        ("Dark".into(), Rc::new(|_, cx| theme::set(cx, true))),
-        (
-            "Match System".into(),
-            Rc::new(|_, cx| {
-                theme::set(
-                    cx,
-                    matches!(
-                        cx.window_appearance(),
-                        WindowAppearance::Dark | WindowAppearance::VibrantDark
-                    ),
-                )
-            }),
-        ),
-    ];
-    choices(window, cx, "Appearance", entries);
+    super::appearance_dialog(window, cx);
 }
 
 fn help(window: &mut Window, cx: &mut App, title: &'static str, lines: &'static [&'static str]) {

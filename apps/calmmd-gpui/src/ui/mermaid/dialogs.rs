@@ -2,7 +2,6 @@ use super::*;
 use crate::diagrams::{self, DiagramType, Graph};
 use gpui_kit::{
     assets::IconName,
-    base::Disableable as _,
     component::{
         input::EditorState,
         select::{Select, SelectState},

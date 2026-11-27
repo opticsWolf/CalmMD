@@ -2,37 +2,45 @@
 
 use crate::{
     editor::MarkdownEditor,
+    locale::tr,
     platform::Platform,
     preview,
     services::Services,
     state::{CoreEvents, WorkspaceState},
     theme,
-    locale::tr,
 };
+use calmmd_core::WindowRegistry;
+use gpui_kit::base::Disableable as _;
+use gpui_kit::{base::StyledExt, prelude::FluentBuilder};
 use gpui_kit::{
     component::{
         WindowExt as _,
-        button::{Button, ButtonVariants},
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         dock::{BasePanel, Panel, PanelEvent},
         global_state::GlobalState,
         input::{Editor, Input, InputState},
         label::Label,
-        menu::AppMenuBar,
-        native_menu::NativeMenu,
+        menu::{ContextMenuExt, PopupMenu},
         resizable::{h_resizable, resizable_panel},
         theme::Theme,
     },
     *,
 };
 use serde_json::Value;
-use calmmd_core::WindowRegistry;
-use gpui_kit::{base::StyledExt, prelude::FluentBuilder};
-use std::{collections::HashSet, path::Path, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 gpui_kit::actions!(
     calmmd,
     [
         OpenFolder,
+        StartupFolder,
         RecentFolders,
         ParentFolder,
         CloseFolder,
@@ -59,7 +67,6 @@ gpui_kit::actions!(
         FilePalette,
         HeadingPalette,
         ToggleSpelling,
-        ToggleHighlight,
         Appearance,
         OpenFile,
         NewDocument,
@@ -92,6 +99,7 @@ gpui_kit::actions!(
         FormatItalic,
         FormatStrike,
         FormatCode,
+        HighlightText,
         FormatLink,
         FormatHeading,
         FormatList,
@@ -104,12 +112,14 @@ gpui_kit::actions!(
         ShowFiles,
         ShowOutline,
         ShowSearch,
+        CloseSearch,
         ShowHistory,
         ToggleLineNumbers,
         ViewSource,
         ViewLive,
         ViewSplit,
         ViewPreview,
+        ToggleResearch,
         ChooseLanguage,
         InterfaceLanguage,
         About,
@@ -118,13 +128,47 @@ gpui_kit::actions!(
     ]
 );
 
-mod parity;
+mod marker;
+mod search_bar;
 mod document_view;
+#[cfg(feature = "okfgraph-library")]
+mod database;
+macro_rules! tabler {
+    ($icon:literal) => {
+        gpui_kit::component::Icon::default()
+            .data(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/tabler/", $icon, ".svg")))
+    };
+}
+
+mod file_icons;
 mod files;
+#[cfg(feature = "okfgraph-library")]
+mod library;
+mod menu_bar;
 mod mermaid;
-mod visual_edit;
+mod parity;
+#[cfg(feature = "research-agent")]
+mod research;
+mod startup_folder;
 mod table;
+mod titlebar;
 mod toolbar;
+pub(crate) mod viewer;
+mod visual_edit;
+
+fn navigation_highlight(row: Stateful<Div>, selected: bool, accent: Hsla) -> Stateful<Div> {
+    let hover = accent.opacity(if selected { 0.24 } else { 0.12 });
+    row.rounded(px(8.))
+        .when(selected, |row| row.bg(accent.opacity(0.18)))
+        .hover(move |style| style.bg(hover))
+}
+
+fn navigation_action_variant(cx: &App) -> ButtonCustomVariant {
+    let accent = Theme::global(cx).accent;
+    ButtonCustomVariant::new(cx)
+        .hover(accent.opacity(0.14))
+        .active(accent.opacity(0.22))
+}
 
 const LINE_NUMBERS_KEY: &str = "gpui/line-numbers";
 
@@ -132,7 +176,8 @@ struct LineNumbers(bool);
 impl Global for LineNumbers {}
 
 fn line_numbers(cx: &App) -> bool {
-    cx.try_global::<LineNumbers>().is_some_and(|preference| preference.0)
+    cx.try_global::<LineNumbers>()
+        .is_some_and(|preference| preference.0)
 }
 
 fn install_app_menus(cx: &mut App) {
@@ -147,9 +192,16 @@ fn localized_menus(cx: &App) -> Vec<Menu> {
         for item in &mut menu.items {
             match item {
                 MenuItem::Submenu(menu) => translate(menu, cx),
-                MenuItem::Action { name, action, checked, .. } => {
+                MenuItem::Action {
+                    name,
+                    action,
+                    checked,
+                    ..
+                } => {
                     *name = tr(cx, name.as_ref()).to_owned().into();
-                    if action.as_any().is::<ToggleLineNumbers>() { *checked = line_numbers(cx); }
+                    if action.as_any().is::<ToggleLineNumbers>() {
+                        *checked = line_numbers(cx);
+                    }
                 }
                 _ => {}
             }
@@ -157,7 +209,9 @@ fn localized_menus(cx: &App) -> Vec<Menu> {
     }
 
     let mut menus = app_menus();
-    for menu in &mut menus { translate(menu, cx); }
+    for menu in &mut menus {
+        translate(menu, cx);
+    }
     menus
 }
 
@@ -165,10 +219,18 @@ fn refresh_menus(windows: &WindowList, cx: &mut App) {
     install_app_menus(cx);
     #[cfg(not(target_os = "macos"))]
     {
-        let views: Vec<_> = windows.0.lock().unwrap().iter().map(|entry| entry.view.clone()).collect();
+        let views: Vec<_> = windows
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.view.clone())
+            .collect();
+        let menus: Vec<_> = localized_menus(cx).into_iter().map(Menu::owned).collect();
         for view in views {
             let menu = view.read(cx).menu.clone();
-            menu.update(cx, |menu, cx| menu.reload(cx));
+            let menus = menus.clone();
+            menu.update(cx, |menu, cx| menu.reload(menus, cx));
         }
     }
 }
@@ -182,6 +244,9 @@ fn app_menus() -> Vec<Menu> {
             MenuItem::action("Open Folder…", OpenFolder),
             MenuItem::action("Open Recent Folder", RecentFolders),
             MenuItem::action("Open Parent Folder", ParentFolder),
+            MenuItem::action("Startup Folder", StartupFolder),
+            #[cfg(feature = "okfgraph-library")]
+            MenuItem::action("OKFGraph Library", library::OpenLibrary),
             MenuItem::action("Spaces", Spaces),
             MenuItem::separator(),
             MenuItem::action("Save", SaveDocument),
@@ -224,6 +289,8 @@ fn app_menus() -> Vec<Menu> {
             MenuItem::action("Live", ViewLive),
             MenuItem::action("Split", ViewSplit),
             MenuItem::action("Preview", ViewPreview),
+            #[cfg(feature = "research-agent")]
+            MenuItem::action("Research", ToggleResearch),
             MenuItem::separator(),
             MenuItem::action("Files", ShowFiles),
             MenuItem::action("Outline", ShowOutline),
@@ -258,7 +325,7 @@ fn app_menus() -> Vec<Menu> {
             MenuItem::action("Italic", FormatItalic),
             MenuItem::action("Strikethrough", FormatStrike),
             MenuItem::action("Inline Code", FormatCode),
-            MenuItem::action("Highlight", ToggleHighlight),
+            MenuItem::action("Highlight", HighlightText),
             MenuItem::separator(),
             MenuItem::action("Heading", FormatHeading),
             MenuItem::action("Heading Level...", ChooseHeading),
@@ -314,15 +381,49 @@ pub fn init(
     services: Arc<Services>,
     events: Entity<CoreEvents>,
     platform: Arc<dyn Platform>,
+    prompt: Option<crate::startup::Prompt>,
 ) {
     let show_numbers = calmmd_core::kv::read(&services.context, LINE_NUMBERS_KEY)
-        .ok().flatten().as_deref() == Some("true");
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("true");
     cx.set_global(LineNumbers(show_numbers));
-    let locale = calmmd_core::kv::read(&services.context, crate::locale::KEY).ok().flatten();
-    gpui_kit::component::set_locale(if locale.as_deref() == Some("de") { "de" } else { "en" });
-    let windows = WindowList(Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
-    register_actions(cx, services.clone(), events.clone(), platform.clone(), windows.clone());
-    open_shell_window(cx, services, events, platform, windows);
+    let locale = calmmd_core::kv::read(&services.context, crate::locale::KEY)
+        .ok()
+        .flatten();
+    gpui_kit::component::set_locale(if locale.as_deref() == Some("de") {
+        "de"
+    } else {
+        "en"
+    });
+    let windows = WindowList(
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    register_actions(
+        cx,
+        services.clone(),
+        events.clone(),
+        platform.clone(),
+        windows.clone(),
+    );
+    let (handle, view) = open_shell_window(cx, services, events, platform, windows);
+    if let Some(prompt) = prompt {
+        match prompt {
+            #[cfg(feature = "okfgraph-library")]
+            crate::startup::Prompt::Library => {
+                after_window_action(cx, handle, move |window, cx| {
+                    library::open_default(&view, window, cx);
+                });
+            }
+            prompt => after_window_action(cx, handle, move |window, cx| {
+                if view.read(cx).state.read(cx).root().is_none() {
+                    startup_folder::show(&view, Some(prompt), window, cx);
+                }
+            }),
+        }
+    }
 }
 
 fn register_actions(
@@ -337,6 +438,22 @@ fn register_actions(
     table::register(cx, &windows);
     files::register(cx, &windows);
     mermaid::register(cx, &windows);
+    startup_folder::register(cx, &windows);
+    #[cfg(feature = "okfgraph-library")]
+    library::register(cx, &windows);
+    #[cfg(feature = "research-agent")]
+    {
+        let research_windows = windows.clone();
+        cx.on_action(move |_: &ToggleResearch, cx| {
+            let Some(entry) = active_entry(&research_windows, cx) else {
+                return;
+            };
+            let _ = entry.view.update(cx, |view, cx| {
+                view.research_open = !view.research_open;
+                cx.notify();
+            });
+        });
+    }
 
     cx.bind_keys([
         #[cfg(target_os = "macos")]
@@ -356,9 +473,18 @@ fn register_actions(
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-w", CloseDocument, None),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-f", ShowSearch, Some("Input")),
+        KeyBinding::new("ctrl-shift-f", ShowSearch, None),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-f", ShowSearch, Some("Input")),
+        KeyBinding::new("cmd-shift-f", ShowSearch, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", EditorFind, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", EditorFind, Some("Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f", EditorFind, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f", EditorFind, Some("Input")),
+        KeyBinding::new("escape", CloseSearch, Some("FindBar")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-b", FormatBold, Some("Input")),
         #[cfg(target_os = "macos")]
@@ -371,28 +497,48 @@ fn register_actions(
 
     let closed_windows = windows.clone();
     let closed_services = services.clone();
-    cx.on_window_closed(move |_, id| {
-        let mut entries = closed_windows.0.lock().unwrap();
-        if let Some(index) = entries.iter().position(|entry| entry.handle.window_id() == id) {
-            let entry = entries.remove(index);
+    cx.on_window_closed(move |cx, id| {
+        let entry = {
+            let mut entries = closed_windows.0.lock().unwrap();
+            entries
+                .iter()
+                .position(|entry| entry.handle.window_id() == id)
+                .map(|index| entries.remove(index))
+        };
+        if let Some(entry) = entry {
+            let state = entry.view.read(cx).state.clone();
+            let _ = state.update(cx, |state, cx| state.flush_before_close(cx));
             closed_services.windows.remove(&entry.label);
             closed_services.claims.release(&entry.label);
             closed_services.autosave.dispose_clean_owner(&entry.label);
             let _ = closed_services.workspace.remove_window(&entry.label);
         }
-    }).detach();
+    })
+    .detach();
     let number_windows = windows.clone();
     cx.on_action(move |_: &ToggleLineNumbers, cx| {
-        let Some(entry) = active_entry(&number_windows, cx) else { return };
+        let Some(entry) = active_entry(&number_windows, cx) else {
+            return;
+        };
         let state = entry.view.read(cx).state.clone();
         let show = !line_numbers(cx);
-        if let Err(error) = calmmd_core::kv::write(state.read(cx).context(), LINE_NUMBERS_KEY, if show { "true" } else { "false" }) {
+        if let Err(error) = calmmd_core::kv::write(
+            state.read(cx).context(),
+            LINE_NUMBERS_KEY,
+            if show { "true" } else { "false" },
+        ) {
             state.update(cx, |state, cx| state.set_message(error, cx));
             return;
         }
         cx.set_global(LineNumbers(show));
         refresh_menus(&number_windows, cx);
-        let views: Vec<_> = number_windows.0.lock().unwrap().iter().map(|entry| entry.view.clone()).collect();
+        let views: Vec<_> = number_windows
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.view.clone())
+            .collect();
         for view in views {
             let view = view.read(cx);
             let editor = view.editor.clone();
@@ -404,12 +550,15 @@ fn register_actions(
 
     let action_open_windows = windows.clone();
     cx.on_action(move |_: &OpenFolder, cx| {
-        let Some(entry) = active_entry(&action_open_windows, cx) else { return };
+        let Some(entry) = active_entry(&action_open_windows, cx) else {
+            return;
+        };
         let view = entry.view.read(cx);
         let platform = view.platform.clone();
         let state = view.state.clone();
         after_window_action(cx, entry.handle, move |window, cx| {
-            let selected = platform.open_folder(window, state.read(cx).active_root().map(Path::new));
+            let selected =
+                platform.open_folder(window, state.read(cx).active_root().map(Path::new));
             cx.spawn(async move |cx| {
                 let Some(path) = selected.await else { return };
                 if let Err(error) = state.update(cx, |state, cx| state.add_folder(path, cx)) {
@@ -418,9 +567,11 @@ fn register_actions(
                         .set_title(crate::locale::translate("Could not open folder"))
                         .set_description(crate::locale::translate(&error))
                         .set_level(rfd::MessageLevel::Error)
-                        .show().await;
+                        .show()
+                        .await;
                 }
-            }).detach();
+            })
+            .detach();
         });
     });
 
@@ -431,9 +582,17 @@ fn register_actions(
             let state = entry.view.read(cx).state.clone();
             let platform = file_platform.clone();
             cx.spawn(async move |cx| {
-                let Some(path) = platform.open_file() else { return };
-                let _ = state.update(cx, |state, cx| state.open_dropped_paths(vec![Value::String(path.to_string_lossy().into_owned())], cx));
-            }).detach();
+                let Some(path) = platform.open_file() else {
+                    return;
+                };
+                let _ = state.update(cx, |state, cx| {
+                    state.open_dropped_paths(
+                        vec![Value::String(path.to_string_lossy().into_owned())],
+                        cx,
+                    )
+                });
+            })
+            .detach();
         }
     });
 
@@ -441,7 +600,7 @@ fn register_actions(
     cx.on_action(move |_: &CloseDocument, cx| {
         if let Some(entry) = active_entry(&close_tabs, cx) {
             let state = entry.view.read(cx).state.clone();
-            if let Some(path) = state.read(cx).active().map(str::to_owned) {
+            if let Some(path) = state.read(cx).active_tab_key() {
                 state.update(cx, |state, cx| state.close_tab(&path, cx));
             }
         }
@@ -449,66 +608,105 @@ fn register_actions(
 
     let html_windows = windows.clone();
     cx.on_action(move |_: &ExportHtml, cx| {
-        let Some(entry) = active_entry(&html_windows, cx) else { return };
-        after_window_action(cx, entry.handle, move |window, cx| parity::export_options(entry.view, window, cx, false));
+        let Some(entry) = active_entry(&html_windows, cx) else {
+            return;
+        };
+        after_window_action(cx, entry.handle, move |window, cx| {
+            parity::export_options(entry.view, window, cx, false)
+        });
     });
     let pdf_windows = windows.clone();
     cx.on_action(move |_: &ExportPdf, cx| {
-        let Some(entry) = active_entry(&pdf_windows, cx) else { return };
-        after_window_action(cx, entry.handle, move |window, cx| parity::export_options(entry.view, window, cx, true));
+        let Some(entry) = active_entry(&pdf_windows, cx) else {
+            return;
+        };
+        after_window_action(cx, entry.handle, move |window, cx| {
+            parity::export_options(entry.view, window, cx, true)
+        });
     });
 
     let mcp_start_windows = windows.clone();
     let mcp_start_services = services.clone();
     cx.on_action(move |_: &StartMcp, cx| {
-        let Some(entry) = active_entry(&mcp_start_windows, cx) else { return };
+        let Some(entry) = active_entry(&mcp_start_windows, cx) else {
+            return;
+        };
         let state = entry.view.read(cx).state.clone();
         let manager = mcp_start_services.mcp.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        mcp_runtime().spawn(async move { let _ = tx.send(manager.start().await); });
+        mcp_runtime().spawn(async move {
+            let _ = tx.send(manager.start().await);
+        });
         cx.spawn(async move |cx| {
-            let result = rx.await.unwrap_or_else(|_| Err("MCP server task stopped".into()));
+            let result = rx
+                .await
+                .unwrap_or_else(|_| Err("MCP server task stopped".into()));
             let _ = cx.update(|cx| match result {
                 Ok(status) => {
                     if let (Some(url), Some(token)) = (status.url, status.token) {
-                        cx.write_to_clipboard(ClipboardItem::new_string(format!("{url} · token: {token}")));
+                        cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                            "{url} · token: {token}"
+                        )));
                     }
-                    state.update(cx, |state, cx| state.set_message("MCP connection copied".into(), cx));
+                    state.update(cx, |state, cx| {
+                        state.set_message("MCP connection copied".into(), cx)
+                    });
                 }
-                Err(error) => state.update(cx, |state, cx| state.set_message(format!("Could not start MCP: {error}"), cx)),
+                Err(error) => state.update(cx, |state, cx| {
+                    state.set_message(format!("Could not start MCP: {error}"), cx)
+                }),
             });
-        }).detach();
+        })
+        .detach();
     });
     let mcp_stop_windows = windows.clone();
     let mcp_stop_services = services.clone();
     cx.on_action(move |_: &StopMcp, cx| {
-        let Some(entry) = active_entry(&mcp_stop_windows, cx) else { return };
+        let Some(entry) = active_entry(&mcp_stop_windows, cx) else {
+            return;
+        };
         let state = entry.view.read(cx).state.clone();
         let manager = mcp_stop_services.mcp.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        mcp_runtime().spawn(async move { manager.stop().await; let _ = tx.send(()); });
+        mcp_runtime().spawn(async move {
+            manager.stop().await;
+            let _ = tx.send(());
+        });
         cx.spawn(async move |cx| {
             let _ = rx.await;
-            let _ = state.update(cx, |state, cx| state.set_message("MCP server stopped".into(), cx));
-        }).detach();
+            let _ = state.update(cx, |state, cx| {
+                state.set_message("MCP server stopped".into(), cx)
+            });
+        })
+        .detach();
     });
 
     let mcp_token_windows = windows.clone();
     let mcp_token_services = services.clone();
     cx.on_action(move |_: &NewMcpToken, cx| {
-        let Some(entry) = active_entry(&mcp_token_windows, cx) else { return };
+        let Some(entry) = active_entry(&mcp_token_windows, cx) else {
+            return;
+        };
         let state = entry.view.read(cx).state.clone();
         let manager = mcp_token_services.mcp.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        mcp_runtime().spawn(async move { let _ = tx.send(manager.new_token().await); });
+        mcp_runtime().spawn(async move {
+            let _ = tx.send(manager.new_token().await);
+        });
         cx.spawn(async move |cx| {
-            let result = rx.await.unwrap_or_else(|_| Err("MCP server task stopped".into()));
+            let result = rx
+                .await
+                .unwrap_or_else(|_| Err("MCP server task stopped".into()));
             let _ = cx.update(|cx| match result {
                 Ok(status) if status.enabled => {
                     if let (Some(url), Some(token)) = (status.url, status.token) {
-                        cx.write_to_clipboard(ClipboardItem::new_string(format!("{url} · token: {token}")));
+                        cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                            "{url} · token: {token}"
+                        )));
                     }
-                    state.update(cx, |state, cx| state.set_message("New MCP token copied".into(), cx));
+                    state.update(cx, |state, cx| {
+                        state.set_message("New MCP token copied".into(), cx)
+                    });
                 }
                 Ok(_) => state.update(cx, |state, cx| {
                     state.set_message("Start the MCP server before rotating its token".into(), cx)
@@ -517,46 +715,77 @@ fn register_actions(
                     state.set_message(format!("Could not rotate the MCP token: {error}"), cx)
                 }),
             });
-        }).detach();
+        })
+        .detach();
     });
 
     let copy_html_windows = windows.clone();
     cx.on_action(move |_: &CopyHtml, cx| {
-        let Some(entry) = active_entry(&copy_html_windows, cx) else { return };
+        let Some(entry) = active_entry(&copy_html_windows, cx) else {
+            return;
+        };
         let state = entry.view.read(cx).state.clone();
         let Some(path) = state.read(cx).active().map(str::to_owned) else {
-            state.update(cx, |state, cx| state.set_message("Open a document before exporting".into(), cx));
+            state.update(cx, |state, cx| {
+                state.set_message("Open a document before exporting".into(), cx)
+            });
             return;
         };
         let text = state.read(cx).text().to_owned();
         cx.spawn(async move |cx| {
-            let result = cx.background_executor().spawn(async move {
-                let prefs = calmmd_core::core::export::prefs::resolve_prefs(None);
-                calmmd_core::core::export::body::build_html(&text, &path, &prefs, &Value::Null, false)
-            }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let prefs = calmmd_core::core::export::prefs::resolve_prefs(None);
+                    calmmd_core::core::export::body::build_html(
+                        &text,
+                        &path,
+                        &prefs,
+                        &Value::Null,
+                        false,
+                    )
+                })
+                .await;
             let _ = cx.update(|cx| match result {
                 Ok(html) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(html));
                     state.update(cx, |state, cx| state.set_message("HTML copied".into(), cx));
                 }
-                Err(error) => state.update(cx, |state, cx| state.set_message(format!("Export failed: {error}"), cx)),
+                Err(error) => state.update(cx, |state, cx| {
+                    state.set_message(format!("Export failed: {error}"), cx)
+                }),
             });
-        }).detach();
+        })
+        .detach();
     });
 
     let save_as_windows = windows.clone();
     let save_as_platform = platform.clone();
     cx.on_action(move |_: &SaveAs, cx| {
-        let Some(entry) = active_entry(&save_as_windows, cx) else { return };
+        let Some(entry) = active_entry(&save_as_windows, cx) else {
+            return;
+        };
         let state = entry.view.read(cx).state.clone();
-        let Some(name) = state.read(cx).active().map(|path| Path::new(path).file_name().unwrap_or_default().to_string_lossy().into_owned()) else {
-            state.update(cx, |state, cx| state.set_message("No document is open".into(), cx)); return;
+        let Some(name) = state.read(cx).active().map(|path| {
+            Path::new(path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        }) else {
+            state.update(cx, |state, cx| {
+                state.set_message("No document is open".into(), cx)
+            });
+            return;
         };
         let platform = save_as_platform.clone();
         cx.spawn(async move |cx| {
-            let Some(path) = platform.save_file(&name) else { return };
+            let Some(path) = platform.save_file(&name) else {
+                return;
+            };
             let _ = state.update(cx, |state, cx| state.save_as(path, cx));
-        }).detach();
+        })
+        .detach();
     });
 
     let save_windows = windows.clone();
@@ -570,19 +799,50 @@ fn register_actions(
 
     let version_windows = windows.clone();
     cx.on_action(move |_: &SaveVersion, cx| {
-        let Some(entry) = active_entry(&version_windows, cx) else { return };
+        let Some(entry) = active_entry(&version_windows, cx) else {
+            return;
+        };
         let state = entry.view.read(cx).state.clone();
-        let Some(path) = state.read(cx).active().map(str::to_owned) else { return };
-        after_window_action(cx, entry.handle, move |window, cx| {
-            crate::menu_dialogs::text_prompt(window, cx, "Save Version", "Version name (optional)", "", move |name, _, cx| {
-                let document = state.read(cx);
-                if document.active() != Some(path.as_str()) {
-                    return Err("The active document changed.".into());
-                }
-                document.services().history.save(&path, document.text(), (!name.is_empty()).then_some(name))?;
-                state.update(cx, |state, cx| state.set_message("Version saved".into(), cx));
-                Ok(())
+        if state
+            .read(cx)
+            .active_ref()
+            .and_then(calmmd_core::core::document_ref::DocumentRef::file_path)
+            .is_none()
+        {
+            state.update(cx, |state, cx| {
+                state.set_message(
+                    "Library revision history is not wired into Save Version yet.".into(),
+                    cx,
+                )
             });
+            return;
+        }
+        let Some(path) = state.read(cx).active().map(str::to_owned) else {
+            return;
+        };
+        after_window_action(cx, entry.handle, move |window, cx| {
+            crate::menu_dialogs::text_prompt(
+                window,
+                cx,
+                "Save Version",
+                "Version name (optional)",
+                "",
+                move |name, _, cx| {
+                    let document = state.read(cx);
+                    if document.active() != Some(path.as_str()) {
+                        return Err("The active document changed.".into());
+                    }
+                    document.services().history.save(
+                        &path,
+                        document.text(),
+                        (!name.is_empty()).then_some(name),
+                    )?;
+                    state.update(cx, |state, cx| {
+                        state.set_message("Version saved".into(), cx)
+                    });
+                    Ok(())
+                },
+            );
         });
     });
     let reveal_windows = windows.clone();
@@ -590,16 +850,31 @@ fn register_actions(
     cx.on_action(move |_: &RevealDocument, cx| {
         if let Some(entry) = active_entry(&reveal_windows, cx) {
             let state = entry.view.read(cx).state.clone();
-            let result = state.read(cx).active().ok_or_else(|| "No document is open".to_owned())
-                .and_then(|path| reveal_platform.reveal(Path::new(path)));
-            if let Err(error) = result { state.update(cx, |state, cx| state.set_message(error, cx)); }
+            let document = state.read(cx).active_ref().cloned();
+            let result = match document {
+                Some(calmmd_core::core::document_ref::DocumentRef::File { path }) => {
+                    reveal_platform.reveal(Path::new(&path))
+                }
+                Some(calmmd_core::core::document_ref::DocumentRef::Library { .. }) => {
+                    Err("Library notes do not have a direct file path yet.".into())
+                }
+                None => Err("No document is open".into()),
+            };
+            if let Err(error) = result {
+                state.update(cx, |state, cx| state.set_message(error, cx));
+            }
         }
     });
 
     let tab_windows = windows.clone();
     cx.on_action(move |action: &OpenInNewTab, cx| {
         if let Some(entry) = active_entry(&tab_windows, cx) {
-            entry.view.read(cx).state.clone().update(cx, |state, cx| state.open_in_new_tab(&action.0, cx));
+            entry
+                .view
+                .read(cx)
+                .state
+                .clone()
+                .update(cx, |state, cx| state.open_in_new_tab(&action.0, cx));
         }
     });
 
@@ -657,7 +932,10 @@ fn register_actions(
     let close_windows = windows.clone();
     cx.on_action(move |_: &CloseWindow, cx| {
         if let Some(entry) = active_entry(&close_windows, cx) {
-            let can_close = entry.view.update(cx, |view, cx| view.state.update(cx, |state, cx| state.flush_before_close(cx)));
+            let can_close = entry.view.update(cx, |view, cx| {
+                view.state
+                    .update(cx, |state, cx| state.flush_before_close(cx))
+            });
             if can_close {
                 after_window_action(cx, entry.handle, |window, _| window.remove_window());
             }
@@ -681,7 +959,6 @@ fn register_actions(
     editor_action!(EditorCopy, gpui_kit::component::input::Copy);
     editor_action!(EditorPaste, gpui_kit::component::input::Paste);
     editor_action!(EditorSelectAll, gpui_kit::component::input::SelectAll);
-    editor_action!(EditorFind, gpui_kit::component::input::Search);
 
     macro_rules! format_action {
         ($action:ty, $before:literal, $after:literal) => {{
@@ -690,10 +967,16 @@ fn register_actions(
                 if let Some(entry) = active_entry(&windows, cx) {
                     let view = entry.view.clone();
                     after_window_action(cx, entry.handle, move |window, cx| {
-                        let Some(input) = input_for_edit(&view, window, cx) else { return };
+                        let Some(input) = input_for_edit(&view, window, cx) else {
+                            return;
+                        };
                         input.update(cx, |editor, cx| {
                             let selected = editor.selected_value();
-                            editor.replace(format!("{}{}{}", $before, selected, $after), window, cx);
+                            editor.replace(
+                                format!("{}{}{}", $before, selected, $after),
+                                window,
+                                cx,
+                            );
                         });
                         sync_edit(&view, &input, window, cx);
                         finish_format_action(&view, &input, window, cx);
@@ -705,24 +988,53 @@ fn register_actions(
     register_inline_toggle::<FormatBold>(cx, &windows, "**");
     register_inline_toggle::<FormatItalic>(cx, &windows, "*");
     register_inline_toggle::<FormatStrike>(cx, &windows, "~~");
-    register_inline_toggle::<ToggleHighlight>(cx, &windows, "==");
     register_inline_toggle::<FormatCode>(cx, &windows, "`");
-    register_insert_dialog::<FormatLink>(cx, &windows, "Insert Link", "Link destination", "", |url, selected| {
-        if url.is_empty() || url.chars().any(char::is_control) {
-            return Err("Enter a link destination.".into());
+    let highlight_windows = windows.clone();
+    cx.on_action(move |_: &HighlightText, cx| {
+        if let Some(entry) = active_entry(&highlight_windows, cx) {
+            after_window_action(cx, entry.handle, move |window, cx| {
+                marker::palette(entry.view, window, cx);
+            });
         }
-        let destination = url.replace('<', "%3C").replace('>', "%3E");
-        let label = if selected.is_empty() { "Link" } else { selected };
-        Ok(format!("[{label}](<{destination}>)"))
     });
-    register_insert_dialog::<InsertTable>(cx, &windows, "Insert Table", "Columns x rows", "2 x 2", markdown_table);
+    register_insert_dialog::<FormatLink>(
+        cx,
+        &windows,
+        "Insert Link",
+        "Link destination",
+        "",
+        |url, selected| {
+            if url.is_empty() || url.chars().any(char::is_control) {
+                return Err("Enter a link destination.".into());
+            }
+            let destination = url.replace('<', "%3C").replace('>', "%3E");
+            let label = if selected.is_empty() {
+                "Link"
+            } else {
+                selected
+            };
+            Ok(format!("[{label}](<{destination}>)"))
+        },
+    );
+    register_insert_dialog::<InsertTable>(
+        cx,
+        &windows,
+        "Insert Table",
+        "Columns x rows",
+        "2 x 2",
+        markdown_table,
+    );
     register_line_format::<FormatHeading>(cx, &windows, "## ");
     register_line_format::<FormatList>(cx, &windows, "- ");
     register_line_format::<OrderedList>(cx, &windows, "1. ");
     register_line_format::<FormatTask>(cx, &windows, "- [ ] ");
     register_line_format::<FormatQuote>(cx, &windows, "> ");
     format_action!(InsertCodeBlock, "```\n", "\n```");
-    format_action!(InsertMermaid, "\n\x60\x60\x60mermaid\nflowchart TD\n    A --> B\n\x60\x60\x60\n", "");
+    format_action!(
+        InsertMermaid,
+        "\n\x60\x60\x60mermaid\nflowchart TD\n    A --> B\n\x60\x60\x60\n",
+        ""
+    );
     format_action!(InsertMath, "$$\n", "\n$$");
     format_action!(InsertRule, "\n---\n", "");
 
@@ -736,18 +1048,34 @@ fn register_actions(
                         cx.notify();
                         view.sidebar.clone()
                     });
-                    sidebar.update(cx, |sidebar, cx| { sidebar.tab = $tab; cx.notify(); });
-                    if $tab == SidebarTab::Search {
-                        let focus = sidebar.read(cx).search.read(cx).focus_handle(cx);
-                        after_window_action(cx, entry.handle, move |window, cx| focus.focus(window, cx));
-                    }
+                    sidebar.update(cx, |sidebar, cx| {
+                        sidebar.tab = $tab;
+                        cx.notify();
+                    });
+
                 }
             });
         }};
     }
     sidebar_action!(ShowFiles, SidebarTab::Files);
     sidebar_action!(ShowOutline, SidebarTab::Outline);
-    sidebar_action!(ShowSearch, SidebarTab::Search);
+    let document_search_windows = windows.clone();
+    cx.on_action(move |_: &EditorFind, cx| {
+        if let Some(entry) = active_entry(&document_search_windows, cx) {
+            let view = entry.view.read(cx);
+            if let Some(path) = view.state.read(cx).active_viewer() {
+                if let Some(viewer) = view.viewers.get(path).cloned() {
+                    viewer.update(cx, |viewer, cx| viewer.find(cx));
+                }
+                return;
+            }
+        }
+        open_search(&document_search_windows, search_bar::Scope::Document, cx);
+    });
+    let folder_search_windows = windows.clone();
+    cx.on_action(move |_: &ShowSearch, cx| {
+        open_search(&folder_search_windows, search_bar::Scope::Folders, cx);
+    });
     sidebar_action!(ShowHistory, SidebarTab::History);
 
     macro_rules! view_action {
@@ -764,32 +1092,48 @@ fn register_actions(
     view_action!(ViewLive, ViewMode::Live);
     view_action!(ViewSplit, ViewMode::Split);
     view_action!(ViewPreview, ViewMode::Preview);
-    cx.bind_keys([KeyBinding::new("escape", document_view::FinishBlock, Some("DocumentBlock"))]);
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        document_view::FinishBlock,
+        Some("DocumentBlock"),
+    )]);
     #[cfg(target_os = "macos")]
     let modes = ["cmd-1", "cmd-2", "cmd-3", "cmd-4"];
     #[cfg(not(target_os = "macos"))]
     let modes = ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4"];
     cx.bind_keys([
-        KeyBinding::new(modes[0], ViewSource, None), KeyBinding::new(modes[1], ViewLive, None),
-        KeyBinding::new(modes[2], ViewSplit, None), KeyBinding::new(modes[3], ViewPreview, None),
+        KeyBinding::new(modes[0], ViewSource, None),
+        KeyBinding::new(modes[1], ViewLive, None),
+        KeyBinding::new(modes[2], ViewSplit, None),
+        KeyBinding::new(modes[3], ViewPreview, None),
     ]);
 
     let language_windows = windows.clone();
     cx.on_action(move |_: &ChooseLanguage, cx| {
-        let Some(entry) = active_entry(&language_windows, cx) else { return };
+        let Some(entry) = active_entry(&language_windows, cx) else {
+            return;
+        };
         let state = entry.view.read(cx).state.clone();
-        after_window_action(cx, entry.handle, move |window, cx| open_language_dialog(state, window, cx));
+        after_window_action(cx, entry.handle, move |window, cx| {
+            open_language_dialog(state, window, cx)
+        });
     });
     cx.on_action(|_: &About, cx| {
-        rfd::MessageDialog::new().set_title(tr(cx, "About CalmMD"))
-            .set_description(tr(cx, "CalmMD — a local Markdown editor\n\nYour documents stay on your computer."))
-            .set_buttons(rfd::MessageButtons::Ok).show();
+        rfd::MessageDialog::new()
+            .set_title(tr(cx, "About CalmMD"))
+            .set_description(tr(
+                cx,
+                "CalmMD — a local Markdown editor\n\nYour documents stay on your computer.",
+            ))
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
     });
     let keep_windows = windows.clone();
     cx.on_action(move |_: &KeepMine, cx| {
         if let Some(entry) = active_entry(&keep_windows, cx) {
             let _ = entry.view.update(cx, |view, cx| {
-                view.state.update(cx, |state, cx| state.resolve_conflict(true, cx));
+                view.state
+                    .update(cx, |state, cx| state.resolve_conflict(true, cx));
             });
         }
     });
@@ -797,7 +1141,8 @@ fn register_actions(
     cx.on_action(move |_: &LoadTheirs, cx| {
         if let Some(entry) = active_entry(&theirs_windows, cx) {
             let _ = entry.view.update(cx, |view, cx| {
-                view.state.update(cx, |state, cx| state.resolve_conflict(false, cx));
+                view.state
+                    .update(cx, |state, cx| state.resolve_conflict(false, cx));
             });
         }
     });
@@ -810,6 +1155,24 @@ fn register_actions(
         }
     });
     cx.on_action(|_: &ToggleTheme, cx| theme::toggle(cx));
+    let appearance_windows = windows.clone();
+    cx.on_action(move |_: &Appearance, cx| {
+        if let Some(entry) = active_entry(&appearance_windows, cx) {
+            after_window_action(cx, entry.handle, |window, cx| appearance_dialog(window, cx));
+        }
+    });
+    let interface_windows = windows.clone();
+    let interface_context = services.context.clone();
+    cx.on_action(move |_: &InterfaceLanguage, cx| {
+        if let Some(entry) = active_entry(&interface_windows, cx) {
+            let state = entry.view.read(cx).state.clone();
+            let windows = interface_windows.clone();
+            let context = interface_context.clone();
+            after_window_action(cx, entry.handle, move |window, cx| {
+                interface_language_dialog(context, windows, state, window, cx)
+            });
+        }
+    });
     cx.bind_keys([
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-z", UndoDocument, None),
@@ -824,7 +1187,11 @@ fn register_actions(
         KeyBinding::new("ctrl-alt-z", UndoDocument, None),
         KeyBinding::new("ctrl-alt-shift-z", RedoDocument, None),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-z", gpui_kit::component::input::Redo, Some("Input")),
+        KeyBinding::new(
+            "ctrl-shift-z",
+            gpui_kit::component::input::Redo,
+            Some("Input"),
+        ),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-alt-t", ToggleTheme, None),
         #[cfg(not(target_os = "macos"))]
@@ -836,8 +1203,19 @@ fn register_actions(
     ]);
     let quit_windows = windows.clone();
     cx.on_action(move |_: &Quit, cx| {
-        let views: Vec<_> = quit_windows.0.lock().unwrap().iter().map(|entry| entry.view.clone()).collect();
-        if views.into_iter().all(|view| view.update(cx, |view, cx| view.state.update(cx, |state, cx| state.flush_before_close(cx)))) {
+        let views: Vec<_> = quit_windows
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.view.clone())
+            .collect();
+        if views.into_iter().all(|view| {
+            view.update(cx, |view, cx| {
+                view.state
+                    .update(cx, |state, cx| state.flush_before_close(cx))
+            })
+        }) {
             cx.quit();
         }
     });
@@ -851,8 +1229,8 @@ fn register_actions(
             }
         }
         async {}
-    }).detach();
-
+    })
+    .detach();
 }
 
 fn open_shell_window(
@@ -861,13 +1239,13 @@ fn open_shell_window(
     events: Entity<CoreEvents>,
     platform: Arc<dyn Platform>,
     windows: WindowList,
-) {
+) -> (AnyWindowHandle, Entity<AppView>) {
     // The core registry starts with "main", so count actual shell windows here. The first window
     // must use "main" too, or the restored session and MCP's default target are not visible.
     let label = window_label(windows.1.fetch_add(1, Ordering::Relaxed));
     services.windows.register(&label);
 
-    let (handle, view) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+    let (handle, view) = gpui_kit::open_window(titlebar::window_options(), cx, |window, cx| {
         cx.new(|cx| {
             AppView::new(
                 window,
@@ -880,21 +1258,42 @@ fn open_shell_window(
         })
     })
     .expect("failed to open CalmMD window");
-    windows.0.lock().unwrap().push(WindowEntry { handle, view, label });
+    windows.0.lock().unwrap().push(WindowEntry {
+        handle,
+        view: view.clone(),
+        label,
+    });
+    (handle, view)
+}
+
+fn open_search(windows: &WindowList, scope: search_bar::Scope, cx: &mut App) {
+    if let Some(entry) = active_entry(windows, cx) {
+        let bar = entry.view.read(cx).search_bar.clone();
+        after_window_action(cx, entry.handle, move |window, cx| {
+            bar.update(cx, |bar, cx| bar.open(Some(scope), window, cx));
+        });
+    }
 }
 
 /// Root view of one GPUI window.
 pub struct AppView {
     state: Entity<WorkspaceState>,
     #[cfg(not(target_os = "macos"))]
-    menu: Entity<AppMenuBar>,
+    menu: Entity<menu_bar::MenuBar>,
     sidebar: Entity<SidebarPanel>,
     editor: Entity<EditorPanel>,
     preview: Entity<PreviewPanel>,
     document_view: Entity<document_view::DocumentView>,
+    viewers: std::collections::HashMap<String, Entity<viewer::Viewer>>,
+    visible_viewer: Option<String>,
+    search_bar: Entity<search_bar::SearchBar>,
     status: Entity<StatusPanel>,
+    #[cfg(feature = "research-agent")]
+    research: Entity<research::ResearchPanel>,
     view_mode: ViewMode,
     sidebar_open: bool,
+    #[cfg(feature = "research-agent")]
+    research_open: bool,
     toolbar_visible: bool,
     toolbar_items: Vec<String>,
     images_in_root: bool,
@@ -910,7 +1309,12 @@ pub struct AppView {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ViewMode { Source, Live, Split, Preview }
+enum ViewMode {
+    Source,
+    Live,
+    Split,
+    Preview,
+}
 
 impl AppView {
     fn new(
@@ -921,29 +1325,61 @@ impl AppView {
         platform: Arc<dyn Platform>,
         window_label: String,
     ) -> Self {
-        let state = cx.new(|cx| WorkspaceState::new(services.clone(), events.clone(), window_label.clone(), cx));
+        let state = cx.new(|cx| {
+            WorkspaceState::new(services.clone(), events.clone(), window_label.clone(), cx)
+        });
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let close_state = state.clone();
         window.on_window_should_close(cx, move |_, cx| {
             close_state.update(cx, |state, cx| state.flush_before_close(cx))
         });
         #[cfg(not(target_os = "macos"))]
-        let menu = AppMenuBar::new(cx);
-        let sidebar = cx.new(|cx| { cx.observe(&state, |_, _, cx| cx.notify()).detach(); SidebarPanel::new(state.clone(), window, cx) });
-        let editor = cx.new(|cx| { cx.observe(&state, |_, _, cx| cx.notify()).detach(); EditorPanel::new(state.clone(), window, cx) });
-        let preview = cx.new(|cx| { cx.observe(&state, |_, _, cx| cx.notify()).detach(); PreviewPanel::new(state.clone(), platform.clone(), cx) });
+        let menus: Vec<_> = localized_menus(cx).into_iter().map(Menu::owned).collect();
+        #[cfg(not(target_os = "macos"))]
+        let menu = menu_bar::MenuBar::new(menus, cx);
+        let sidebar = cx.new(|cx| {
+            cx.observe(&state, |_, _, cx| cx.notify()).detach();
+            SidebarPanel::new(state.clone(), cx)
+        });
+        let editor = cx.new(|cx| {
+            cx.observe(&state, |_, _, cx| cx.notify()).detach();
+            EditorPanel::new(state.clone(), window, cx)
+        });
+        let preview = cx.new(|cx| {
+            cx.observe(&state, |_, _, cx| cx.notify()).detach();
+            PreviewPanel::new(state.clone(), platform.clone(), cx)
+        });
         let document_view = cx.new(|cx| {
             cx.observe(&state, |_, _, cx| cx.notify()).detach();
             document_view::DocumentView::new(state.clone(), editor.clone(), platform.clone())
         });
+        let owner = cx.entity().downgrade();
+        let search_bar = cx.new(|cx| search_bar::SearchBar::new(owner, state.clone(), window, cx));
         let source_input = editor.read(cx).editor.input.clone();
         cx.observe(&source_input, |_, _, cx| cx.notify()).detach();
         cx.observe(&document_view, |_, _, cx| cx.notify()).detach();
-        let status = cx.new(|cx| { cx.observe(&state, |_, _, cx| cx.notify()).detach(); StatusPanel::new(state.clone(), cx) });
+        let status = cx.new(|cx| {
+            cx.observe(&state, |_, _, cx| cx.notify()).detach();
+            StatusPanel::new(state.clone(), cx)
+        });
+        #[cfg(feature = "research-agent")]
+        let research = cx.new(|cx| {
+            cx.observe(&state, |_, _, cx| cx.notify()).detach();
+            research::ResearchPanel::new(
+                state.clone(),
+                services.clone(),
+                platform.clone(),
+                window,
+                cx,
+            )
+        });
 
         let toolbar_items = toolbar::load(state.read(cx));
         let images_in_root = calmmd_core::kv::read(state.read(cx).context(), "gpui/image-location")
-            .ok().flatten().as_deref() == Some("root");
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("root");
         Self {
             state,
             #[cfg(not(target_os = "macos"))]
@@ -952,9 +1388,16 @@ impl AppView {
             editor,
             preview,
             document_view,
+            viewers: Default::default(),
+            visible_viewer: None,
+            search_bar,
             status,
+            #[cfg(feature = "research-agent")]
+            research,
             view_mode: ViewMode::Live,
             sidebar_open: true,
+            #[cfg(feature = "research-agent")]
+            research_open: false,
             toolbar_visible: true,
             toolbar_items,
             images_in_root,
@@ -967,10 +1410,35 @@ impl AppView {
         }
     }
 
+    fn render_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let workspace = self.state.read(cx);
+        let active = workspace.active_viewer().map(str::to_owned);
+        self.viewers.retain(|path, view| {
+            if self.state.read(cx).tabs().contains(path) {
+                return true;
+            }
+            view.update(cx, |view, cx| view.release(window, cx));
+            false
+        });
+        if self.visible_viewer != active {
+            if let Some(previous) = self.visible_viewer.as_ref().and_then(|path| self.viewers.get(path)) {
+                previous.update(cx, |view, cx| view.detach_textures(window, cx));
+            }
+            self.visible_viewer = active.clone();
+        }
+        let path = active?;
+        let format = viewer::Format::of(&path)?;
+        let viewer = self.viewers.entry(path.clone()).or_insert_with(|| {
+            cx.new(|cx| viewer::Viewer::new(path.into(), format, self.platform.clone(), cx))
+        });
+        Some(div().size_full().child(viewer.clone()).into_any_element())
+    }
+
     fn set_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if self.view_mode != mode {
             self.view_mode = mode;
-            self.document_view.update(cx, |document, cx| document.set_mode(mode, cx));
+            self.document_view
+                .update(cx, |document, cx| document.set_mode(mode, cx));
             cx.notify();
         }
     }
@@ -984,84 +1452,184 @@ impl AppView {
             ("split", "Split", IconName::Columns2, ViewMode::Split),
             ("preview", "Preview", IconName::Eye, ViewMode::Preview),
         ] {
-            controls = controls.child(Button::new(id).icon(icon).tooltip(tr(cx, label))
-                .accessibility_label(tr(cx, label)).toggled(self.view_mode == mode).ghost().compact()
-                .when(self.view_mode == mode, |button| button.bg(selection))
-                .on_click(cx.listener(move |view, _, _, cx| view.set_mode(mode, cx))));
+            controls = controls.child(
+                Button::new(id)
+                    .icon(icon)
+                    .tooltip(tr(cx, label))
+                    .accessibility_label(tr(cx, label))
+                    .toggled(self.view_mode == mode)
+                    .ghost()
+                    .compact()
+                    .when(self.view_mode == mode, |button| button.bg(selection))
+                    .on_click(cx.listener(move |view, _, _, cx| view.set_mode(mode, cx))),
+            );
         }
         controls
     }
-
-
 }
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.clone();
         let theme = Theme::global(cx);
-        let (background, border, accent, selection) = (theme.background, theme.border, theme.accent, theme.selection);
-        let title = self.state.read(cx).title();
-        let title = format!("{title} — CalmMD");
+        let (background, border, accent, selection) = (
+            theme.background,
+            theme.border,
+            theme.accent,
+            theme.selection,
+        );
+        let title = match self.state.read(cx).active_tab_key() {
+            Some(_) => format!("{} — CalmMD", self.state.read(cx).title()),
+            None => "CalmMD".to_owned(),
+        };
         if self.last_title != title {
             window.set_window_title(&title);
             self.last_title = title;
         }
-        let mut root = div().v_flex().size_full();
+        let root = div()
+            .id("workspace-root")
+            .v_flex()
+            .size_full()
+            .child(titlebar::render(self, window, cx));
         #[cfg(not(target_os = "macos"))]
-        {
-            // AppMenuBar fills its parent. Without a fixed-height wrapper it consumes the whole
-            // window and leaves the dock zero pixels tall.
-            root = root.child(
+        let root = root.when(!titlebar::can_fit_menus(window), |root| {
+            root.child(
                 div()
                     .h(px(28.0))
                     .flex_shrink_0()
                     .bg(background)
                     .child(self.menu.clone()),
-            );
-        }
-        let mut tabs = div().id("document-tabs").h_flex().items_center().h(px(38.)).flex_shrink_0().border_b_1().border_color(border).px(px(8.)).overflow_x_scroll();
-        let sidebar_label = tr(cx, if self.sidebar_open { "Hide Sidebar" } else { "Show Sidebar" });
-        tabs = tabs.child(Button::new("toggle-files-pane").icon(gpui_kit::assets::IconName::PanelLeft)
-            .tooltip(sidebar_label).accessibility_label(sidebar_label).toggled(self.sidebar_open)
-            .ghost().compact().on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)));
-        let active = self.state.read(cx).active().map(str::to_owned);
+            )
+        });
+        let mut tabs = div()
+            .id("document-tabs")
+            .h_flex()
+            .items_center()
+            .gap_1()
+            .h(px(38.))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(border)
+            .px(px(8.))
+            .overflow_x_scroll();
+        let active = self.state.read(cx).active_tab_key();
         for path in self.state.read(cx).tabs() {
             let path = path.clone();
-            let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+            let name = self.state.read(cx).tab_label(&path);
             let selected = active.as_deref() == Some(&path);
             let open_state = self.state.clone();
             let close_state = self.state.clone();
             let close_path = path.clone();
-            tabs = tabs.child(div().h_flex().items_center().when(selected, |el| el.border_b_2().border_color(accent))
-                .child(Button::new(ElementId::Name(format!("tab:{path}").into())).label(name).ghost().compact()
-                    .on_click(move |_, _, cx| open_state.update(cx, |state, cx| state.open_document(&path, cx))))
-                .child(Button::new(ElementId::Name(format!("close-tab:{close_path}").into())).label("×").ghost().compact()
-                    .tooltip(tr(cx, "Close Tab")).accessibility_label(tr(cx, "Close Tab"))
-                    .on_click(move |_, _, cx| close_state.update(cx, |state, cx| state.close_tab(&close_path, cx)))));
+            tabs = tabs.child(
+                navigation_highlight(
+                    div().id(SharedString::from(format!("tab-row:{path}"))),
+                    selected,
+                    accent,
+                )
+                    .h_flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new(ElementId::Name(format!("tab:{path}").into()))
+                            .label(name)
+                            .custom(ButtonCustomVariant::new(cx))
+                            .compact()
+                            .on_click(move |_, _, cx| {
+                                open_state.update(cx, |state, cx| state.open_document(&path, cx))
+                            }),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("close-tab:{close_path}").into()))
+                            .label("×")
+                            .custom(navigation_action_variant(cx))
+                            .compact()
+                            .tooltip(tr(cx, "Close Tab"))
+                            .accessibility_label(tr(cx, "Close Tab"))
+                            .on_click(move |_, _, cx| {
+                                close_state.update(cx, |state, cx| state.close_tab(&close_path, cx))
+                            }),
+                    ),
+            );
         }
-        tabs = tabs.child(Button::new("add-tab").label("+").ghost().compact()
-            .tooltip(tr(cx, "New Tab")).accessibility_label(tr(cx, "New Tab"))
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(NewTab), cx)));
-        let panes = match self.view_mode {
+        tabs = tabs.child(
+            Button::new("add-tab")
+                .label("+")
+                .ghost()
+                .compact()
+                .tooltip(tr(cx, "New Tab"))
+                .accessibility_label(tr(cx, "New Tab"))
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(NewTab), cx)),
+        );
+        let viewer = self.render_viewer(window, cx);
+        let read_only = viewer.is_some();
+        let panes = viewer.unwrap_or_else(|| match self.view_mode {
             ViewMode::Split => h_resizable("document-panes")
-                .child(resizable_panel().size_range(px(180.)..px(4000.)).child(self.editor.clone()))
-                .child(resizable_panel().size_range(px(180.)..px(4000.)).child(self.preview.clone())).into_any_element(),
-            ViewMode::Source => div().size_full().child(self.editor.clone()).into_any_element(),
-            ViewMode::Live | ViewMode::Preview => div().size_full().child(self.document_view.clone()).into_any_element(),
-        };
-        tabs = tabs.child(div().flex_1()).child(self.mode_switch(selection, cx));
-        let diagram_tools = mermaid::render(self, cx);
-        let main = div().v_flex().size_full().child(tabs)
-            .when(self.toolbar_visible, |main| main.child(toolbar::render(&self.toolbar_items, border, cx)))
+                .child(
+                    resizable_panel()
+                        .size_range(px(180.)..px(4000.))
+                        .child(self.editor.clone()),
+                )
+                .child(
+                    resizable_panel()
+                        .size_range(px(180.)..px(4000.))
+                        .child(self.preview.clone()),
+                )
+                .into_any_element(),
+            ViewMode::Source => div()
+                .size_full()
+                .child(self.editor.clone())
+                .into_any_element(),
+            ViewMode::Live | ViewMode::Preview => div()
+                .size_full()
+                .child(self.document_view.clone())
+                .into_any_element(),
+        });
+        if !read_only && !titlebar::can_fit_modes(window) {
+            tabs = tabs
+                .child(div().flex_1())
+                .child(self.mode_switch(selection, cx));
+        }
+        let diagram_tools = (!read_only).then(|| mermaid::render(self, cx)).flatten();
+        let main = div()
+            .v_flex()
+            .size_full()
+            .child(tabs)
+            .when(!read_only && self.toolbar_visible, |main| {
+                main.child(toolbar::render(&self.toolbar_items, border, cx))
+            })
             .children(diagram_tools)
-            .child(div().flex_1().min_h(px(0.)).child(panes));
-        let body = if self.sidebar_open {
+            .child(div().flex_1().min_h(px(0.)).child(panes))
+            .child(self.search_bar.clone());
+        let workspace_layout = if self.sidebar_open {
             h_resizable("workspace-columns")
-                .child(resizable_panel().size(px(248.)).size_range(px(180.)..px(480.)).fixed().child(self.sidebar.clone()))
-                .child(resizable_panel().child(main)).into_any_element()
+                .child(
+                    resizable_panel()
+                        .size(px(248.))
+                        .size_range(px(180.)..px(480.))
+                        .fixed()
+                        .child(self.sidebar.clone()),
+                )
+                .child(resizable_panel().child(main))
+                .into_any_element()
         } else {
             main.into_any_element()
         };
+        #[cfg(feature = "research-agent")]
+        let body = if self.research_open {
+            h_resizable("research-columns")
+                .child(resizable_panel().child(workspace_layout))
+                .child(
+                    resizable_panel()
+                        .size(px(380.))
+                        .size_range(px(300.)..px(760.))
+                        .child(self.research.clone()),
+                )
+                .into_any_element()
+        } else {
+            workspace_layout
+        };
+        #[cfg(not(feature = "research-agent"))]
+        let body = workspace_layout;
         root.can_drop(|value, _, _| value.downcast_ref::<ExternalPaths>().is_some())
             .on_drop::<ExternalPaths>(move |paths, _, cx| {
                 let values: Vec<Value> = paths
@@ -1071,19 +1639,46 @@ impl Render for AppView {
                     .collect();
                 let _ = state.update(cx, |state, cx| state.open_dropped_paths(values, cx));
             })
-            .on_mouse_down(MouseButton::Right, |event, window, cx| {
-                NativeMenu::new()
-                    .menu(tr(cx, "New Document"), Box::new(NewDocument))
-                    .menu(tr(cx, "Open Folder…"), Box::new(OpenFolder))
-                    .separator()
-                    .menu(tr(cx, "Undo"), Box::new(UndoDocument))
-                    .menu(tr(cx, "Redo"), Box::new(RedoDocument))
-                    .separator()
-                    .menu(tr(cx, "Appearance"), Box::new(ToggleTheme))
-                    .show(event.position, window, cx);
-            })
             .child(div().flex_1().min_h(px(0.)).child(body))
-            .child(div().h(px(28.)).flex_shrink_0().border_t_1().border_color(border).child(self.status.clone()))
+            .child(
+                div()
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(self.status.clone()),
+            )
+            .context_menu(|menu, _, cx| {
+                menu
+                    .menu_with_icon(
+                        tr(cx, "New Document"),
+                        file_icons::menu_action(gpui_kit::assets::IconName::FilePlus),
+                        Box::new(NewDocument),
+                    )
+                    .menu_with_icon(
+                        tr(cx, "Open Folder…"),
+                        file_icons::menu_action(gpui_kit::assets::IconName::FolderOpen),
+                        Box::new(OpenFolder),
+                    )
+                    .separator()
+                    .menu_with_icon(
+                        tr(cx, "Undo"),
+                        file_icons::menu_action(gpui_kit::assets::IconName::Undo2),
+                        Box::new(UndoDocument),
+                    )
+                    .menu_with_icon(
+                        tr(cx, "Redo"),
+                        file_icons::menu_action(gpui_kit::assets::IconName::Redo2),
+                        Box::new(RedoDocument),
+                    )
+                    .separator()
+                    .menu_with_icon(
+                        tr(cx, "Appearance"),
+                        file_icons::menu_action(gpui_kit::assets::IconName::Palette),
+                        Box::new(Appearance),
+                    )
+                    .scrollable(false)
+            })
     }
 }
 
@@ -1120,84 +1715,230 @@ fn open_language_dialog(state: Entity<WorkspaceState>, window: &mut Window, cx: 
     };
     window.open_dialog(cx, move |dialog, _, cx| {
         let selected = state.read(cx).spell_language();
-        let mut choices = div().id("spelling-languages").v_flex().gap_1().max_h(px(320.)).overflow_y_scroll();
-        for dictionary in dictionaries.iter().filter(|dictionary| dictionary.installed) {
-            let Some(language) = dictionary.languages.first().cloned() else { continue };
+        let mut choices = div()
+            .id("spelling-languages")
+            .v_flex()
+            .gap_1()
+            .max_h(px(320.))
+            .overflow_y_scroll();
+        for dictionary in dictionaries
+            .iter()
+            .filter(|dictionary| dictionary.installed)
+        {
+            let Some(language) = dictionary.languages.first().cloned() else {
+                continue;
+            };
             let state = state.clone();
             let is_selected = selected == Some(&language);
-            let label = if is_selected { format!("{} ({})", dictionary.label, tr(cx, "selected")) } else { dictionary.label.clone() };
-            choices = choices.child(Button::new(ElementId::Name(dictionary.id.clone().into())).label(label)
-                .on_click(move |_, window, cx| {
-                    state.update(cx, |state, cx| state.set_spell_language(Some(language.clone()), cx));
-                    window.close_dialog(cx);
-                }));
+            let label = if is_selected {
+                format!("{} ({})", dictionary.label, tr(cx, "selected"))
+            } else {
+                dictionary.label.clone()
+            };
+            choices = choices.child(
+                Button::new(ElementId::Name(dictionary.id.clone().into()))
+                    .label(label)
+                    .on_click(move |_, window, cx| {
+                        state.update(cx, |state, cx| {
+                            state.set_spell_language(Some(language.clone()), cx)
+                        });
+                        window.close_dialog(cx);
+                    }),
+            );
         }
         let state = state.clone();
-        dialog.title(tr(cx, "Spelling Language")).child(choices)
-            .footer(Button::new("disable-spelling").label(tr(cx, "Turn off spell check")).on_click(move |_, window, cx| {
-                state.update(cx, |state, cx| state.set_spell_language(None, cx));
-                window.close_dialog(cx);
-            }))
+        dialog
+            .title(tr(cx, "Spelling Language"))
+            .child(choices)
+            .footer(
+                Button::new("disable-spelling")
+                    .label(tr(cx, "Turn off spell check"))
+                    .on_click(move |_, window, cx| {
+                        state.update(cx, |state, cx| state.set_spell_language(None, cx));
+                        window.close_dialog(cx);
+                    }),
+            )
     });
+}
+
+fn appearance_dialog(window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, |dialog, _, cx| {
+        let selected = theme::selected(cx);
+        let column = |dark| {
+            div().v_flex().flex_1().gap_1().children(
+                theme::PALETTES.iter().filter(move |entry| entry.2 == dark).map(
+                    |&(id, label, _)| {
+                        Button::new(id).label(label).compact()
+                            .when(selected == id, |button| button.primary())
+                            .on_click(move |_, window, cx| {
+                                theme::choose(cx, id);
+                                window.close_dialog(cx);
+                            })
+                    },
+                ),
+            )
+        };
+        dialog.title(tr(cx, "Appearance"))
+            .child(div().h_flex().items_start().gap_3().child(column(false)).child(column(true)))
+
+    });
+}
+
+fn interface_language_dialog(
+    context: calmmd_core::AppContext,
+    windows: WindowList,
+    state: Entity<WorkspaceState>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let selected_german = &*gpui_kit::component::locale() == "de";
+        let choices = div()
+            .h_flex()
+            .gap_2()
+            .child(
+                Button::new("interface-language-english")
+                    .label("English")
+                    .when(!selected_german, |button| button.primary())
+                    .on_click({
+                        let context = context.clone();
+                        let windows = windows.clone();
+                        let state = state.clone();
+                        move |_, window, cx| {
+                            set_interface_language("en", &context, &windows, &state, window, cx);
+                        }
+                    }),
+            )
+            .child(
+                Button::new("interface-language-german")
+                    .label("Deutsch")
+                    .when(selected_german, |button| button.primary())
+                    .on_click({
+                        let context = context.clone();
+                        let windows = windows.clone();
+                        let state = state.clone();
+                        move |_, window, cx| {
+                            set_interface_language("de", &context, &windows, &state, window, cx);
+                        }
+                    }),
+            );
+        dialog
+            .title(tr(cx, "Interface Language"))
+            .child(choices)
+            .footer(
+                Button::new("interface-language-close")
+                    .label(tr(cx, "Close"))
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            )
+    });
+}
+
+fn set_interface_language(
+    language: &'static str,
+    context: &calmmd_core::AppContext,
+    windows: &WindowList,
+    state: &Entity<WorkspaceState>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Err(error) = calmmd_core::kv::write(context, crate::locale::KEY, language) {
+        state.update(cx, |state, cx| state.set_message(error, cx));
+        window.refresh();
+        return;
+    }
+    gpui_kit::component::set_locale(language);
+    refresh_menus(windows, cx);
+    cx.refresh_windows();
+    window.close_dialog(cx);
 }
 
 fn export_document(view: &Entity<AppView>, pdf: bool, options: Value, cover: Value, cx: &mut App) {
     let state = view.read(cx).state.clone();
     let document = state.read(cx);
     let Some(path) = document.active().map(str::to_owned) else {
-        state.update(cx, |state, cx| state.set_message("Open a document before exporting".into(), cx));
+        state.update(cx, |state, cx| {
+            state.set_message("Open a document before exporting".into(), cx)
+        });
         return;
     };
     let text = document.text().to_owned();
     let extension = if pdf { "pdf" } else { "html" };
-    let name = Path::new(&path).with_extension(extension).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let name = Path::new(&path)
+        .with_extension(extension)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     let platform = view.read(cx).platform.clone();
     cx.spawn(async move |cx| {
-        let Some(output) = platform.save_file(&name) else { return };
+        let Some(output) = platform.save_file(&name) else {
+            return;
+        };
         let out = output.to_string_lossy().into_owned();
         let displayed_path = out.clone();
-        let result = cx.background_executor().spawn(async move {
-            let source = Path::new(&path);
-            if source == output || std::fs::canonicalize(&output).ok().zip(std::fs::canonicalize(source).ok())
-                .is_some_and(|(output, source)| output == source) {
-                return Err("Choose an export destination different from the source document.".into());
-            }
-            use calmmd_core::core::export::{body, prefs};
-            let prefs = prefs::resolve_prefs(Some(&options));
-            let fallback = Path::new(&path).file_stem().unwrap_or_default().to_string_lossy();
-            let cover = prefs::resolve_cover(&text, &fallback, (!cover.is_null()).then_some(&cover), &prefs);
-            if pdf {
-                body::export_pdf(&path, &out, &text, &prefs, &cover)
-            } else {
-                body::export_html(&path, &out, &text, &prefs, &cover)
-            }
-        }).await;
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let source = Path::new(&path);
+                if source == output
+                    || std::fs::canonicalize(&output)
+                        .ok()
+                        .zip(std::fs::canonicalize(source).ok())
+                        .is_some_and(|(output, source)| output == source)
+                {
+                    return Err(
+                        "Choose an export destination different from the source document.".into(),
+                    );
+                }
+                use calmmd_core::core::export::{body, prefs};
+                let prefs = prefs::resolve_prefs(Some(&options));
+                let fallback = Path::new(&path)
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let cover = prefs::resolve_cover(
+                    &text,
+                    &fallback,
+                    (!cover.is_null()).then_some(&cover),
+                    &prefs,
+                );
+                if pdf {
+                    body::export_pdf(&path, &out, &text, &prefs, &cover)
+                } else {
+                    body::export_html(&path, &out, &text, &prefs, &cover)
+                }
+            })
+            .await;
         let message = match result {
             Ok(_) => format!("Exported {displayed_path}"),
             Err(error) => format!("Export failed: {error}"),
         };
         let _ = state.update(cx, |state, cx| state.set_message(message, cx));
-    }).detach();
+    })
+    .detach();
 }
 
-fn input_for_edit(view: &Entity<AppView>, window: &mut Window, cx: &mut App)
-    -> Option<Entity<gpui_kit::component::input::EditorState>>
-{
+fn input_for_edit(
+    view: &Entity<AppView>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<gpui_kit::component::input::EditorState>> {
     let view = view.read(cx);
     let state = view.state.read(cx);
     let path = state.active()?.to_owned();
     let document = view.document_view.read(cx);
-    if view.view_mode != ViewMode::Preview {
-        if let Some(input) = document.input(cx) {
+    if let Some(input) = document.input(cx) {
+        if !document.is_visual_edit(cx) {
             return Some(input);
         }
     }
     let selection = document.visual_selection(cx);
-    if view.view_mode == ViewMode::Preview && document.input(cx).is_some() && selection.is_none() {
+    if document.is_visual_edit(cx) && selection.is_none() {
         return None;
     }
     let text = state.text().to_owned();
-    let selection = selection.or_else(|| (view.view_mode == ViewMode::Preview).then_some(text.len()..text.len()));
+    let selection = selection
+        .or_else(|| (view.view_mode == ViewMode::Preview).then_some(text.len()..text.len()));
     view.editor.clone().update(cx, |panel, cx| {
         panel.editor.sync_text(Some(&path), &text, window, cx);
         let input = panel.editor.input.clone();
@@ -1216,12 +1957,16 @@ fn sync_edit(
 ) {
     let view = view.read(cx);
     if view.document_view.read(cx).input(cx).as_ref() == Some(input) {
-        view.document_view.clone().update(cx, |view, cx| view.apply_edit(input, window, cx));
+        view.document_view
+            .clone()
+            .update(cx, |view, cx| view.apply_edit(input, window, cx));
     } else if &view.editor.read(cx).editor.input == input {
         let text = input.read(cx).value().to_string();
         let document = view.document_view.clone();
         let state = view.state.clone();
-        document.update(cx, |document, cx| document.source_command(&text, window, cx));
+        document.update(cx, |document, cx| {
+            document.source_command(&text, window, cx)
+        });
         state.update(cx, |state, cx| state.editor_changed(text, cx));
     }
 }
@@ -1233,9 +1978,11 @@ fn finish_format_action(
     cx: &mut App,
 ) {
     let view = view.read(cx);
-    let visible = if view.view_mode == ViewMode::Preview {
+    let visible = if matches!(view.view_mode, ViewMode::Preview | ViewMode::Live) {
         view.document_view.read(cx).input(cx)
-    } else { Some(input.clone()) };
+    } else {
+        Some(input.clone())
+    };
     if let Some(input) = visible {
         input.read(cx).focus_handle(cx).focus(window, cx);
     }
@@ -1244,22 +1991,37 @@ fn finish_format_action(
 fn register_inline_toggle<A: Action>(cx: &mut App, windows: &WindowList, marker: &'static str) {
     let windows = windows.clone();
     cx.on_action(move |_: &A, cx| {
-        let Some(entry) = active_entry(&windows, cx) else { return };
+        let Some(entry) = active_entry(&windows, cx) else {
+            return;
+        };
         let view = entry.view.clone();
         after_window_action(cx, entry.handle, move |window, cx| {
-            let Some(input) = input_for_edit(&view, window, cx) else { return };
+            let Some(input) = input_for_edit(&view, window, cx) else {
+                return;
+            };
             input.update(cx, |editor, cx| {
                 let value = editor.value();
                 let range = editor.selected_range();
                 let selected = &value[range.clone()];
-                if let Some(inner) = selected.strip_prefix(marker).and_then(|part| part.strip_suffix(marker)) {
+                if let Some(inner) = selected
+                    .strip_prefix(marker)
+                    .and_then(|part| part.strip_suffix(marker))
+                {
                     editor.replace(inner, window, cx);
-                } else if value[..range.start].ends_with(marker) && value[range.end..].starts_with(marker) {
-                    editor.set_selected_range(range.start - marker.len()..range.end + marker.len(), cx);
+                } else if value[..range.start].ends_with(marker)
+                    && value[range.end..].starts_with(marker)
+                {
+                    editor.set_selected_range(
+                        range.start - marker.len()..range.end + marker.len(),
+                        cx,
+                    );
                     editor.replace(selected, window, cx);
                 } else if !selected.is_empty() {
                     editor.replace(format!("{marker}{selected}{marker}"), window, cx);
-                    editor.set_selected_range(range.start + marker.len()..range.end + marker.len(), cx);
+                    editor.set_selected_range(
+                        range.start + marker.len()..range.end + marker.len(),
+                        cx,
+                    );
                 }
             });
             sync_edit(&view, &input, window, cx);
@@ -1271,24 +2033,40 @@ fn register_inline_toggle<A: Action>(cx: &mut App, windows: &WindowList, marker:
 fn register_line_format<A: Action>(cx: &mut App, windows: &WindowList, prefix: &'static str) {
     let windows = windows.clone();
     cx.on_action(move |_: &A, cx| {
-        let Some(entry) = active_entry(&windows, cx) else { return };
+        let Some(entry) = active_entry(&windows, cx) else {
+            return;
+        };
         let view = entry.view.clone();
         after_window_action(cx, entry.handle, move |window, cx| {
-            let Some(input) = input_for_edit(&view, window, cx) else { return };
+            let Some(input) = input_for_edit(&view, window, cx) else {
+                return;
+            };
             input.update(cx, |editor, cx| {
                 let source = editor.value();
                 let selection = editor.selected_range();
-                let start = source[..selection.start].rfind('\n').map_or(0, |offset| offset + 1);
+                let start = source[..selection.start]
+                    .rfind('\n')
+                    .map_or(0, |offset| offset + 1);
                 // A selection ending at the start of a line excludes that line.
-                let end = if selection.end > selection.start && source[..selection.end].ends_with('\n') {
-                    selection.end - 1
-                } else {
-                    source[selection.end..].find('\n').map_or(source.len(), |offset| selection.end + offset)
-                };
-                let replacement = source[start..end].split('\n').map(|line| {
-                    if let Some(rest) = line.strip_prefix(prefix) { rest.to_owned() }
-                    else { format!("{prefix}{line}") }
-                }).collect::<Vec<_>>().join("\n");
+                let end =
+                    if selection.end > selection.start && source[..selection.end].ends_with('\n') {
+                        selection.end - 1
+                    } else {
+                        source[selection.end..]
+                            .find('\n')
+                            .map_or(source.len(), |offset| selection.end + offset)
+                    };
+                let replacement = source[start..end]
+                    .split('\n')
+                    .map(|line| {
+                        if let Some(rest) = line.strip_prefix(prefix) {
+                            rest.to_owned()
+                        } else {
+                            format!("{prefix}{line}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 editor.set_selected_range(start..end, cx);
                 editor.replace(replacement, window, cx);
             });
@@ -1308,37 +2086,62 @@ fn register_insert_dialog<A: Action>(
 ) {
     let windows = windows.clone();
     cx.on_action(move |_: &A, cx| {
-        let Some(entry) = active_entry(&windows, cx) else { return };
+        let Some(entry) = active_entry(&windows, cx) else {
+            return;
+        };
         let view = entry.view.clone();
         let state = view.read(cx).state.clone();
         after_window_action(cx, entry.handle, move |window, cx| {
             let Some(path) = state.read(cx).active().map(str::to_owned) else {
-                state.update(cx, |state, cx| state.set_message("Open a document first.".into(), cx));
+                state.update(cx, |state, cx| {
+                    state.set_message("Open a document first.".into(), cx)
+                });
                 return;
             };
-            let Some(input) = input_for_edit(&view, window, cx) else { return };
+            let Some(input) = input_for_edit(&view, window, cx) else {
+                return;
+            };
             let original = input.read(cx).value();
             let source = state.read(cx).text().to_owned();
             let selection = input.read(cx).selected_range();
-            crate::menu_dialogs::text_prompt(window, cx, title, label, initial, move |value, window, cx| {
-                if state.read(cx).active() != Some(path.as_str()) || input.read(cx).value() != original || state.read(cx).text() != source {
-                    return Err("The document changed. Reopen this dialog to try again.".into());
-                }
-                let replacement = build(value, original.get(selection.clone()).unwrap_or_default())?;
-                input.update(cx, |editor, cx| {
-                    editor.set_selected_range(selection.clone(), cx);
-                    editor.replace(replacement, window, cx);
-                });
-                sync_edit(&view, &input, window, cx);
-                Ok(())
-            });
+            crate::menu_dialogs::text_prompt(
+                window,
+                cx,
+                title,
+                label,
+                initial,
+                move |value, window, cx| {
+                    if state.read(cx).active() != Some(path.as_str())
+                        || input.read(cx).value() != original
+                        || state.read(cx).text() != source
+                    {
+                        return Err("The document changed. Reopen this dialog to try again.".into());
+                    }
+                    let replacement =
+                        build(value, original.get(selection.clone()).unwrap_or_default())?;
+                    input.update(cx, |editor, cx| {
+                        editor.set_selected_range(selection.clone(), cx);
+                        editor.replace(replacement, window, cx);
+                    });
+                    sync_edit(&view, &input, window, cx);
+                    Ok(())
+                },
+            );
         });
     });
 }
 
 fn markdown_table(dimensions: &str, selection: &str) -> Result<String, String> {
-    let (columns, rows) = dimensions.split_once(['x', 'X', '\u{00d7}']).ok_or("Enter columns x rows, for example 3 x 2.")?;
-    let parse = |value: &str| value.trim().parse::<usize>().ok().filter(|size| (1..=30).contains(size));
+    let (columns, rows) = dimensions
+        .split_once(['x', 'X', '\u{00d7}'])
+        .ok_or("Enter columns x rows, for example 3 x 2.")?;
+    let parse = |value: &str| {
+        value
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|size| (1..=30).contains(size))
+    };
     let (Some(columns), Some(rows)) = (parse(columns), parse(rows)) else {
         return Err("Use a number from 1 to 30 for each dimension.".into());
     };
@@ -1348,7 +2151,11 @@ fn markdown_table(dimensions: &str, selection: &str) -> Result<String, String> {
         row(vec!["---".into(); columns]),
     ];
     let mut first_cell = vec![String::new(); columns];
-    first_cell[0] = selection.lines().collect::<Vec<_>>().join(" ").replace('|', r"\|");
+    first_cell[0] = selection
+        .lines()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('|', r"\|");
     table.push(row(first_cell));
     table.extend((1..rows).map(|_| row(vec![String::new(); columns])));
     Ok(format!("\n\n{}\n\n", table.join("\n")))
@@ -1356,7 +2163,11 @@ fn markdown_table(dimensions: &str, selection: &str) -> Result<String, String> {
 
 /// GPUI temporarily takes the window out of the application during a click
 /// or shortcut dispatch. Reopening its handle in the callback would fail.
-fn after_window_action(cx: &mut App, handle: AnyWindowHandle, run: impl FnOnce(&mut Window, &mut App) + 'static) {
+fn after_window_action(
+    cx: &mut App,
+    handle: AnyWindowHandle,
+    run: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
     cx.defer(move |cx| {
         if let Err(error) = handle.update(cx, |_, window, cx| run(window, cx)) {
             eprintln!("Could not dispatch CalmMD window action: {error}");
@@ -1364,7 +2175,12 @@ fn after_window_action(cx: &mut App, handle: AnyWindowHandle, run: impl FnOnce(&
     });
 }
 
-fn dispatch_editor_action(view: &Entity<AppView>, action: Box<dyn Action>, window: &mut Window, cx: &mut App) {
+fn dispatch_editor_action(
+    view: &Entity<AppView>,
+    action: Box<dyn Action>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     if view.read(cx).state.read(cx).active().is_none() {
         return;
     }
@@ -1376,7 +2192,9 @@ fn dispatch_editor_action(view: &Entity<AppView>, action: Box<dyn Action>, windo
             focus.dispatch_action(action.as_ref(), window, cx);
             return;
         }
-        if mode == ViewMode::Preview { return; }
+        if mode == ViewMode::Preview {
+            return;
+        }
         view.update(cx, |view, cx| {
             view.set_mode(ViewMode::Source, cx);
         });
@@ -1387,7 +2205,14 @@ fn dispatch_editor_action(view: &Entity<AppView>, action: Box<dyn Action>, windo
             window.dispatch_action(action, cx);
         });
     } else {
-        let focus = view.read(cx).editor.read(cx).editor.input.read(cx).focus_handle(cx);
+        let focus = view
+            .read(cx)
+            .editor
+            .read(cx)
+            .editor
+            .input
+            .read(cx)
+            .focus_handle(cx);
         focus.focus(window, cx);
         focus.dispatch_action(action.as_ref(), window, cx);
     }
@@ -1399,46 +2224,54 @@ fn panel_focus(cx: &App) -> FocusHandle {
 
 fn mcp_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("MCP runtime"))
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("MCP runtime")
+    })
 }
 
 struct SidebarPanel {
     state: Entity<WorkspaceState>,
-    search: Entity<InputState>,
     focus: FocusHandle,
     tab: SidebarTab,
     expanded: HashSet<String>,
     collapsed_roots: HashSet<String>,
-    _search_subscription: Subscription,
+    favourites_collapsed: bool,
+    selected_source: Option<String>,
+    #[cfg(feature = "okfgraph-library")]
+    database: Entity<database::DatabaseTree>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SidebarTab { Files, Outline, Search, History }
+enum SidebarTab {
+    Files,
+    #[cfg(feature = "okfgraph-library")]
+    Database,
+    Outline,
+    History,
+}
 
 impl SidebarPanel {
-    fn new(
-        state: Entity<WorkspaceState>,
-            window: &mut Window,
-        cx: &mut App,
-    ) -> Self {
-        let search_hint = tr(cx, "Search notes");
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(search_hint));
-        let search_state = search.clone();
-        let state_for_search = state.clone();
-        let search_subscription = cx.subscribe(&search, move |_, event: &gpui_kit::component::input::InputEvent, cx| {
-            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
-                let query = search_state.read(cx).value().to_string();
-                state_for_search.update(cx, |state, cx| state.set_search_query(query, cx));
-            }
+    fn new(state: Entity<WorkspaceState>, cx: &mut Context<Self>) -> Self {
+        #[cfg(feature = "okfgraph-library")]
+        let database = cx.new(|cx| {
+            cx.observe(&state, |_, _, cx| cx.notify()).detach();
+            database::DatabaseTree::new(state.clone())
         });
+        #[cfg(feature = "okfgraph-library")]
+        cx.observe(&database, |_, _, cx| cx.notify()).detach();
         Self {
             state,
-            search,
             focus: panel_focus(cx),
             tab: SidebarTab::Files,
+            selected_source: None,
+            #[cfg(feature = "okfgraph-library")]
+            database,
             expanded: HashSet::new(),
             collapsed_roots: HashSet::new(),
-            _search_subscription: search_subscription,
+            favourites_collapsed: false,
         }
     }
 }
@@ -1450,8 +2283,8 @@ impl Focusable for SidebarPanel {
     }
 }
 impl BasePanel for SidebarPanel {
-    fn panel_name(&self) ->  &'static str {
-"Files"
+    fn panel_name(&self) -> &'static str {
+        "Files"
     }
 }
 
@@ -1465,93 +2298,232 @@ impl Render for SidebarPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let theme = Theme::global(cx);
-        let sidebar_bg = if theme.mode.is_dark() { rgb(0x1c2028) } else { rgb(0xf5f6f8) };
-        let mut column = div().id("sidebar-content").v_flex().flex_1().min_h(px(0.)).overflow_y_scroll();
+        let sidebar_bg = if theme.mode.is_dark() {
+            rgb(0x1c2028)
+        } else {
+            rgb(0xf5f6f8)
+        };
+        let mut column = div()
+            .id("sidebar-content")
+            .v_flex()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll();
         column = column.child(
             div().px(px(12.0)).pt(px(10.0)).pb(px(8.0)).child(
-                Button::new("spaces").label(state.space_name().unwrap_or_else(|| tr(cx, "No Space").into()))
-                    .ghost().w_full().on_click(|_, window, cx| window.dispatch_action(Box::new(Spaces), cx)),
+                Button::new("spaces")
+                    .label(
+                        state
+                            .space_name()
+                            .unwrap_or_else(|| tr(cx, "No Space").into()),
+                    )
+                    .ghost()
+                    .w_full()
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(Spaces), cx)),
             ),
         );
-        let mut nav = div().h_flex().flex_wrap().items_center().mx(px(10.)).mb(px(8.)).gap(px(1.));
+        let mut nav = div()
+            .h_flex()
+            .flex_wrap()
+            .items_center()
+            .mx(px(10.))
+            .mb(px(8.))
+            .gap(px(1.));
         for (tab, id, title) in [
-            (SidebarTab::Files, "side-files", "Files"),
+            (SidebarTab::Files, "side-files", "Filesystem"),
+            #[cfg(feature = "okfgraph-library")]
+            (SidebarTab::Database, "side-database", "Database"),
             (SidebarTab::Outline, "side-outline", "Outline"),
-            (SidebarTab::Search, "side-search", "Search"),
             (SidebarTab::History, "side-history", "History"),
         ] {
-            nav = nav.child(Button::new(id).label(tr(cx, title)).ghost().compact().flex_shrink_0()
-                .when(self.tab == tab, |button| button.bg(theme.muted))
-                .on_click(cx.listener(move |this, _, _, cx| { this.tab = tab; cx.notify(); })));
-        }
-        column = column.child(nav);
-        if self.tab == SidebarTab::Files {
-        column = column.child(self.render_files(cx));
-        let state = self.state.read(cx);
-
-        if !state.recovery_drafts().is_empty() {
-            column = column.child(div().px(px(12.0)).py(px(6.0)).child(Label::new(tr(cx, "RECOVER DRAFTS"))));
-            for draft in state.recovery_drafts() {
-                let id = draft.id.clone();
-                let path = draft.record.path.as_deref().unwrap_or("");
-                let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
-                let state = self.state.clone();
-                column = column.child(div().px(px(8.0)).child(
-                    Button::new(ElementId::Name(format!("recover-draft:{id}").into()))
-                        .label(crate::locale::message(cx, &format!("Recover {name}")))
-                        .compact()
-                        .on_click(move |_, _, cx| state.update(cx, |state, cx| state.recover_draft(&id, cx)))
-                ));
-            }
-        }
-
-        } else if self.tab == SidebarTab::Search {
-        column = column.child(div().px(px(12.0)).pb(px(8.0)).child(Input::new(&self.search)));
-        for hit in state.search_results() {
-            let line = hit.line;
-            let path = hit.path.clone();
-            let state = self.state.clone();
-            column = column.child(
-                div().px(px(8.0)).child(
-                    Button::new(ElementId::Name(format!("search-hit:{path}:{}", hit.line).into()))
-                        .label(format!(
-                            "{}:{} {}",
-                            hit.path.rsplit(['/', '\\']).next().unwrap_or(&hit.path),
-                            hit.line + 1,
-                            hit.text.trim()
-                        ))
-                        .compact()
-                        .on_click(move |_, _window, cx| {
-                            state.update(cx, |state, cx| state.open_document(&path, cx));
-                            if state.read(cx).active() == Some(path.as_str()) {
-                                parity::jump_in_window(_window, cx, line);
-                            }
-                        }),
-                ),
+            nav = nav.child(
+                Button::new(id)
+                    .label(tr(cx, title))
+                    .ghost()
+                    .compact()
+                    .flex_shrink_0()
+                    .when(self.tab == tab, |button| button.bg(theme.muted))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tab = tab;
+                        #[cfg(feature = "okfgraph-library")]
+                        if tab == SidebarTab::Database {
+                            this.database.update(cx, |database, cx| database.refresh(cx));
+                        }
+                        cx.notify();
+                    })),
             );
         }
+        column = column.child(nav);
+        #[cfg(feature = "okfgraph-library")]
+        if self.tab == SidebarTab::Database {
+            column = column.child(self.database.clone());
+        }
+
+        if self.tab == SidebarTab::Files {
+            column = column.child(self.render_files(cx));
+            let state = self.state.read(cx);
+
+            if !state.recovery_drafts().is_empty() {
+                column = column.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .child(Label::new(tr(cx, "RECOVER DRAFTS"))),
+                );
+                for draft in state.recovery_drafts() {
+                    let id = draft.id.clone();
+                    let path = draft.record.path.as_deref().unwrap_or("");
+                    let name = draft
+                        .record
+                        .document_ref
+                        .as_ref()
+                        .and_then(calmmd_core::core::document_ref::DocumentRef::library_ids)
+                        .map(|(_, note_id)| {
+                            format!(
+                                "{} {}",
+                                tr(cx, "Library note"),
+                                &note_id[..note_id.len().min(8)]
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
+                        });
+                    let state = self.state.clone();
+                    column = column.child(
+                        div().px(px(8.0)).child(
+                            Button::new(ElementId::Name(format!("recover-draft:{id}").into()))
+                                .label(crate::locale::message(cx, &format!("Recover {name}")))
+                                .compact()
+                                .on_click(move |_, _, cx| {
+                                    state.update(cx, |state, cx| state.recover_draft(&id, cx))
+                                }),
+                        ),
+                    );
+                }
+            }
         } else if self.tab == SidebarTab::Outline {
             if let Ok(parsed) = calmmd_core::core::markdown::parse_document(state.text()) {
                 if parsed.headings.is_empty() {
-                    column = column.child(div().px(px(12.)).child(Label::new(tr(cx, "No headings")).text_color(theme.muted_foreground)));
+                    column = column.child(div().px(px(12.)).child(
+                        Label::new(tr(cx, "No headings")).text_color(theme.muted_foreground),
+                    ));
                 }
                 for heading in parsed.headings {
-                    column = column.child(div().px(px(12. + 10. * (heading.level.saturating_sub(1) as f32)))
-                        .child(Button::new(("outline-line", heading.line)).label(heading.text).ghost().compact()
-                            .on_click(move |_, window, cx| parity::jump_in_window(window, cx, heading.line))));
+                    column = column.child(
+                        div()
+                            .px(px(12. + 10. * (heading.level.saturating_sub(1) as f32)))
+                            .child(
+                                Button::new(("outline-line", heading.line))
+                                    .label(heading.text)
+                                    .ghost()
+                                    .compact()
+                                    .on_click(move |_, window, cx| {
+                                        parity::jump_in_window(window, cx, heading.line)
+                                    }),
+                            ),
+                    );
                 }
             }
-        } else {
-            let versions = state.active().and_then(|path| state.services().history.list(path).ok()).unwrap_or_default();
-            if versions.is_empty() {
-                column = column.child(div().px(px(12.)).child(Label::new(tr(cx, "No saved versions")).text_color(theme.muted_foreground)));
+        } else if self.tab == SidebarTab::History {
+            #[cfg(feature = "okfgraph-library")]
+            if matches!(
+                state.active_ref(),
+                Some(calmmd_core::core::document_ref::DocumentRef::Library { .. })
+            ) {
+                let revisions = state.library_revisions().to_vec();
+                let current_revision = state.active_library_revision();
+                if revisions.is_empty() {
+                    column = column.child(div().px(px(12.)).child(
+                        Label::new(tr(cx, "No saved versions")).text_color(theme.muted_foreground),
+                    ));
+                }
+                for revision in revisions {
+                    let state = self.state.clone();
+                    let number = revision.revision;
+                    column = column.child(Button::new(ElementId::Name(format!("library-revision:{number}").into()))
+                        .label(format!("{} {number}", tr(cx, "Revision")))
+                        .ghost().compact().disabled(Some(number) == current_revision)
+                        .on_click(move |_, window, cx| {
+                            let state = state.clone();
+                            window.open_dialog(cx, move |dialog, _, cx| {
+                                let state = state.clone();
+                                dialog.title(tr(cx, "Restore version"))
+                                    .child(Label::new(tr(cx, "CalmMD will add the restored text as a new database revision.")))
+                                    .footer(Button::new("restore-library-revision-confirm").label(tr(cx, "Restore"))
+                                        .on_click(move |_, window, cx| {
+                                            let result = state.update(cx, |state, cx| state.restore_library_revision(number, cx));
+                                            if let Err(error) = result {
+                                                state.update(cx, |state, cx| state.set_message(error, cx));
+                                            }
+                                            window.close_dialog(cx);
+                                        }))
+                            });
+                        }));
+                }
+            } else {
+                let versions = state
+                    .active_ref()
+                    .and_then(calmmd_core::core::document_ref::DocumentRef::file_path)
+                    .and_then(|path| state.services().history.list(path).ok())
+                    .unwrap_or_default();
+                if versions.is_empty() {
+                    column = column.child(div().px(px(12.)).child(
+                        Label::new(tr(cx, "No saved versions")).text_color(theme.muted_foreground),
+                    ));
+                }
+                for version in versions {
+                    let state = self.state.clone();
+                    let Some(path) = state.read(cx).active().map(str::to_owned) else {
+                        break;
+                    };
+                    let caption = version
+                        .name
+                        .unwrap_or_else(|| tr(cx, "Saved version").into());
+                    let id = version.id;
+                    column = column.child(Button::new(ElementId::Name(format!("restore-version:{id}").into()))
+                        .label(crate::locale::message(cx, &format!("Restore {caption}"))).ghost().compact()
+                        .on_click(move |_, window, cx| {
+                            let state = state.clone();
+                            let path = path.clone();
+                            let id = id.clone();
+                            window.open_dialog(cx, move |dialog, _, cx| {
+                                let state = state.clone();
+                                let path = path.clone();
+                                let id = id.clone();
+                                dialog.title(tr(cx, "Restore version")).child(Label::new(tr(cx, "CalmMD will save the current text in history before restoring this version.")))
+                                    .footer(Button::new("restore-version-confirm").label(tr(cx, "Restore")).on_click(move |_, window, cx| {
+                                        let result = state.update(cx, |state, cx| state.restore_version(&path, &id, cx));
+                                        if let Err(error) = result {
+                                            state.update(cx, |state, cx| state.set_message(error, cx));
+                                        }
+                                        window.close_dialog(cx);
+                                    }))
+                            });
+                        }));
+                }
             }
-            for version in versions {
-                let state = self.state.clone();
-                let Some(path) = state.read(cx).active().map(str::to_owned) else { break };
-                let caption = version.name.unwrap_or_else(|| tr(cx, "Saved version").into());
-                let id = version.id;
-                column = column.child(Button::new(ElementId::Name(format!("restore-version:{id}").into()))
+            #[cfg(not(feature = "okfgraph-library"))]
+            {
+                let versions = state
+                    .active_ref()
+                    .and_then(calmmd_core::core::document_ref::DocumentRef::file_path)
+                    .and_then(|path| state.services().history.list(path).ok())
+                    .unwrap_or_default();
+                if versions.is_empty() {
+                    column = column.child(div().px(px(12.)).child(
+                        Label::new(tr(cx, "No saved versions")).text_color(theme.muted_foreground),
+                    ));
+                }
+                for version in versions {
+                    let state = self.state.clone();
+                    let Some(path) = state.read(cx).active().map(str::to_owned) else {
+                        break;
+                    };
+                    let caption = version
+                        .name
+                        .unwrap_or_else(|| tr(cx, "Saved version").into());
+                    let id = version.id;
+                    column = column.child(Button::new(ElementId::Name(format!("restore-version:{id}").into()))
                     .label(crate::locale::message(cx, &format!("Restore {caption}"))).ghost().compact()
                     .on_click(move |_, window, cx| {
                         let state = state.clone();
@@ -1571,35 +2543,51 @@ impl Render for SidebarPanel {
                                 }))
                         });
                     }));
+                }
             }
         }
 
-        div().v_flex().size_full().bg(sidebar_bg).child(column).child(
-            div()
-                .h_flex().flex_shrink_0()
-                .px(px(10.0))
-                .py(px(8.0))
-                .gap(px(4.0))
-                .child(
-                    Button::new("new-document").icon(gpui_kit::assets::IconName::FilePlus)
-                        .label(tr(cx, "New"))
-                        .compact()
-                        .on_click(|_, window, cx| window.dispatch_action(Box::new(NewDocument), cx)),
-                )
-                .child(
-                    Button::new("save-document").icon(gpui_kit::assets::IconName::Save)
-                        .label(tr(cx, "Save"))
-                        .compact()
-                        .on_click(|_, window, cx| window.dispatch_action(Box::new(SaveDocument), cx)),
-                )
-                .child(
-                    Button::new("open-folder-footer").icon(gpui_kit::assets::IconName::FolderPlus)
-                        .label(tr(cx, "Folder"))
-                        .tooltip(tr(cx, "Add Folder"))
-                        .compact()
-                        .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenFolder), cx)),
-                ),
-        )
+        div()
+            .v_flex()
+            .size_full()
+            .bg(sidebar_bg)
+            .child(column)
+            .child(
+                div()
+                    .h_flex()
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .gap(px(4.0))
+                    .child(
+                        Button::new("new-document")
+                            .icon(gpui_kit::assets::IconName::FilePlus)
+                            .label(tr(cx, "New"))
+                            .compact()
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(NewDocument), cx)
+                            }),
+                    )
+                    .child(
+                        Button::new("save-document")
+                            .icon(gpui_kit::assets::IconName::Save)
+                            .label(tr(cx, "Save"))
+                            .compact()
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(SaveDocument), cx)
+                            }),
+                    )
+                    .child(
+                        Button::new("open-folder-footer")
+                            .icon(gpui_kit::assets::IconName::FolderPlus)
+                            .label(tr(cx, "Folder"))
+                            .tooltip(tr(cx, "Add Folder"))
+                            .compact()
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenFolder), cx)
+                            }),
+                    ),
+            )
     }
 }
 
@@ -1613,7 +2601,11 @@ impl EditorPanel {
     fn new(state: Entity<WorkspaceState>, window: &mut Window, cx: &mut App) -> Self {
         let text = state.read(cx).text().to_owned();
         let editor = MarkdownEditor::new(window, cx, state.clone(), &text);
-        Self { state, editor, zoom: 1.0 }
+        Self {
+            state,
+            editor,
+            zoom: 1.0,
+        }
     }
 }
 
@@ -1624,8 +2616,8 @@ impl Focusable for EditorPanel {
     }
 }
 impl BasePanel for EditorPanel {
-    fn panel_name(&self) ->  &'static str {
-"Editor"
+    fn panel_name(&self) -> &'static str {
+        "Editor"
     }
 }
 
@@ -1637,25 +2629,35 @@ impl Panel for EditorPanel {
 
 impl Render for EditorPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (path, text, language, query, context) = {
+        let (path, text, language, context) = {
             let state = self.state.read(cx);
             (
                 state.active().map(str::to_owned),
                 state.text().to_owned(),
                 state.spell_language().map(str::to_owned),
-                state.search_query().to_owned(),
                 state.context().clone(),
             )
         };
         self.editor.sync_text(path.as_deref(), &text, window, cx);
         let show_numbers = line_numbers(cx);
-        self.editor.input.update(cx, |input, cx| input.set_line_number(show_numbers, window, cx));
-        self.editor.refresh_decorations(&context, &text, language.as_deref(), &query, cx);
+        self.editor.input.update(cx, |input, cx| {
+            input.set_line_number(show_numbers, window, cx)
+        });
+        self.editor
+            .refresh_decorations(&context, &text, language.as_deref(), cx);
         div()
             .v_flex()
             .size_full()
-            .when(self.state.read(cx).active().is_none(), |pane| pane.child(Label::new(tr(cx, "Select a document, or create a new one.")).p_4()))
-            .when(self.state.read(cx).active().is_some(), |pane| pane.child(Editor::new(&self.editor.input).text_size(px(18. * self.zoom)).h(gpui_kit::relative(1.0))))
+            .when(self.state.read(cx).active().is_none(), |pane| {
+                pane.child(Label::new(tr(cx, "Select a document, or create a new one.")).p_4())
+            })
+            .when(self.state.read(cx).active().is_some(), |pane| {
+                pane.child(
+                    Editor::new(&self.editor.input)
+                        .text_size(px(18. * self.zoom))
+                        .h(gpui_kit::relative(1.0)),
+                )
+            })
     }
 }
 
@@ -1684,8 +2686,8 @@ impl Focusable for PreviewPanel {
     }
 }
 impl BasePanel for PreviewPanel {
-    fn panel_name(&self) ->  &'static str {
-"Preview"
+    fn panel_name(&self) -> &'static str {
+        "Preview"
     }
 }
 
@@ -1698,15 +2700,24 @@ impl Panel for PreviewPanel {
 impl Render for PreviewPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.clone();
-        let text = if state.read(cx).active().is_some() { state.read(cx).text().to_owned() }
-            else { tr(cx, "Select a document, or create a new one.").to_owned() };
-        let view = preview::view(&text, state.clone(), self.platform.clone())
+        let text = if state.read(cx).active().is_some() {
+            state.read(cx).text().to_owned()
+        } else {
+            tr(cx, "Select a document, or create a new one.").to_owned()
+        };
+        let view = preview::view(&text, state.clone(), self.platform.clone(), cx)
             .on_link_click(move |url, _, _window, cx| {
                 let target = url.to_string();
                 state.update(cx, |state, cx| state.open_link(&target, cx));
             });
         let _ = window;
-        div().size_full().px(px(36.0)).pt(px(38.0)).text_size(px(18. * self.zoom)).font_family("Georgia").child(view)
+        div()
+            .size_full()
+            .px(px(36.0))
+            .pt(px(38.0))
+            .text_size(px(18. * self.zoom))
+            .font_family("Georgia")
+            .child(view)
     }
 }
 
@@ -1716,10 +2727,7 @@ struct StatusPanel {
 }
 
 impl StatusPanel {
-    fn new(
-        state: Entity<WorkspaceState>,
-        cx: &mut App,
-    ) -> Self {
+    fn new(state: Entity<WorkspaceState>, cx: &mut App) -> Self {
         Self {
             state,
             focus: panel_focus(cx),
@@ -1734,7 +2742,7 @@ impl Focusable for StatusPanel {
     }
 }
 impl BasePanel for StatusPanel {
-    fn panel_name(&self) ->  &'static str {
+    fn panel_name(&self) -> &'static str {
         "calmmd-status".into()
     }
 }
@@ -1752,8 +2760,22 @@ impl Render for StatusPanel {
         let words = text.split_whitespace().count();
         let chars = text.chars().count();
         let lines = text.lines().count().max(1);
-        let save_status = if state.conflict() { "Changed on disk" } else {
-            match state.autosave_status() { "dirty" => "Edited", "saving" => "Saving…", "error" => "Couldn’t save, retrying", _ => "Saved" }
+        let save_status = if state.conflict() {
+            if matches!(
+                state.active_ref(),
+                Some(calmmd_core::core::document_ref::DocumentRef::Library { .. })
+            ) {
+                "Library conflict"
+            } else {
+                "Changed on disk"
+            }
+        } else {
+            match state.autosave_status() {
+                "dirty" => "Edited",
+                "saving" => "Saving…",
+                "error" => "Couldn’t save, retrying",
+                _ => "Saved",
+            }
         };
         let mut row = div()
             .h_flex()
@@ -1762,38 +2784,74 @@ impl Render for StatusPanel {
             .px(px(10.0))
             .size_full()
             .child(Label::new(tr(cx, save_status)))
-            .child(Label::new(crate::locale::message(cx, state.message())).text_color(Theme::global(cx).muted_foreground))
+            .child(
+                Label::new(crate::locale::message(cx, state.message()))
+                    .text_color(Theme::global(cx).muted_foreground),
+            )
             .child(div().flex_1())
-            .child(Label::new(format!("{words} {}  ·  {chars} {}  ·  {lines} {}", tr(cx, "words"), tr(cx, "characters"), tr(cx, "lines"))))
+            .child(Label::new(format!(
+                "{words} {}  ·  {chars} {}  ·  {lines} {}",
+                tr(cx, "words"),
+                tr(cx, "characters"),
+                tr(cx, "lines")
+            )))
             .child(
                 Button::new("line-number-toggle")
                     .icon(gpui_kit::assets::IconName::ListOrdered)
                     .accessibility_label(tr(cx, "Line Numbers"))
                     .tooltip(tr(cx, "Line Numbers"))
-                    .ghost().compact()
-                    .when(line_numbers(cx), |button| button.bg(Theme::global(cx).selection))
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleLineNumbers), cx)),
+                    .ghost()
+                    .compact()
+                    .when(line_numbers(cx), |button| {
+                        button.bg(Theme::global(cx).selection)
+                    })
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleLineNumbers), cx)
+                    }),
             )
             .child(
                 Button::new("cycle-spell")
-                    .label(state.spell_language().unwrap_or(tr(cx, "Spelling off")).to_owned())
+                    .label(
+                        state
+                            .spell_language()
+                            .unwrap_or(tr(cx, "Spelling off"))
+                            .to_owned(),
+                    )
                     .ghost()
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ChooseLanguage), cx)),
             )
             .child(
                 Button::new("toggle-theme")
-                    .label("◐")
+                    .icon(gpui_kit::assets::IconName::Palette)
+                    .accessibility_label(tr(cx, "Appearance"))
+                    .tooltip(tr(cx, "Appearance"))
+                    .compact()
                     .ghost()
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(Appearance), cx)),
             );
         if state.conflict() {
             row = row
-                .child(Button::new("keep-mine").label(tr(cx, "Keep mine")).on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(KeepMine), cx);
-                }))
-                .child(Button::new("load-theirs").label(tr(cx, if state.missing_conflict_file() { "Discard draft" } else { "Load theirs" })).on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(LoadTheirs), cx);
-                }));
+                .child(
+                    Button::new("keep-mine")
+                        .label(tr(cx, "Keep mine"))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(KeepMine), cx);
+                        }),
+                )
+                .child(
+                    Button::new("load-theirs")
+                        .label(tr(
+                            cx,
+                            if state.missing_conflict_file() {
+                                "Discard draft"
+                            } else {
+                                "Load theirs"
+                            },
+                        ))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(LoadTheirs), cx);
+                        }),
+                );
         }
         row
     }
@@ -1823,7 +2881,13 @@ mod tests {
     #[test]
     fn app_menus_cover_file_edit_and_view_actions() {
         let menus = app_menus();
-        assert_eq!(menus.iter().map(|menu| menu.name.to_string()).collect::<Vec<_>>(), ["File", "Edit", "View", "Insert", "Format", "Tools", "Help"]);
+        assert_eq!(
+            menus
+                .iter()
+                .map(|menu| menu.name.to_string())
+                .collect::<Vec<_>>(),
+            ["File", "Edit", "View", "Insert", "Format", "Tools", "Help"]
+        );
         let edit_labels = menus[1]
             .items
             .iter()

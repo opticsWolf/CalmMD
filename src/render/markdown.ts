@@ -207,6 +207,29 @@ function renderers(md: MarkdownIt) {
   };
 }
 
+/** Color suffixes belong to the adjacent highlight, not to its visible text. */
+function highlightColors(md: MarkdownIt): void {
+  md.core.ruler.after('inline', 'calm_highlight_colors', (state) => {
+    for (const block of state.tokens) {
+      const inline = block.children;
+      if (!inline) continue;
+      const opens: Token[] = [];
+      for (let i = 0; i < inline.length; i++) {
+        const token = inline[i];
+        if (token.type === 'mark_open') opens.push(token);
+        if (token.type !== 'mark_close') continue;
+        const open = opens.pop();
+        const next = inline[i + 1];
+        if (!open || next?.type !== 'text') continue;
+        const color = /^\{(#[0-9a-f]{6})\}/i.exec(next.content);
+        if (!color) continue;
+        open.attrSet('style', 'background-color: ' + color[1] + '59');
+        next.content = next.content.slice(color[0].length);
+      }
+    }
+  });
+}
+
 export function createMarkdown(): MarkdownIt {
   const md = markdownit({ html: true, linkify: true, typographer: false, breaks: false });
   // markdown-it blocks all data: URLs except a few raster image types. Also allow inline SVG
@@ -220,6 +243,7 @@ export function createMarkdown(): MarkdownIt {
   md.use(frontMatterPlugin);
   md.use(footnote);
   md.use(mark);
+  md.use(highlightColors);
   md.use(sub);
   md.use(sup);
   md.use(mathPlugin);

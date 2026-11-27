@@ -17,6 +17,10 @@ pub struct DirEntry {
 /// Folders we never show: they're huge, generated, or tool-internal.
 const SKIP_DIRS: &[&str] = &["node_modules", ".git", ".hg", ".svn", "target", "__pycache__", ".DS_Store"];
 
+pub fn is_ignored_directory(name: &str) -> bool {
+    SKIP_DIRS.contains(&name)
+}
+
 /// Natural, case-insensitive order: "Chapter 2" before "Chapter 10".
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
@@ -64,7 +68,7 @@ pub fn list(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<DirEntry>> {
             if !show_hidden && name.starts_with('.') {
                 return None;
             }
-            if is_dir && SKIP_DIRS.contains(&name.as_str()) {
+            if is_dir && is_ignored_directory(&name) {
                 return None;
             }
             Some(DirEntry { path: e.path().to_string_lossy().into_owned(), name, is_dir })
