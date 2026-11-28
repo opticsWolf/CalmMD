@@ -93,6 +93,14 @@ impl WindowRegistry for ShellWindows {
     }
 }
 
+#[cfg(feature = "okfgraph-library")]
+#[derive(Default)]
+struct Libraries {
+    // The first entry is the active library. Paths are persisted in this order.
+    paths: Vec<std::path::PathBuf>,
+    opened: Option<Arc<calmmd_core::core::library::Library>>,
+}
+
 /// All core services shared by windows in one GPUI process.
 #[allow(dead_code)]
 pub struct Services {
@@ -109,7 +117,7 @@ pub struct Services {
     runtime: tokio::runtime::Runtime,
     runtime_handle: tokio::runtime::Handle,
     #[cfg(feature = "okfgraph-library")]
-    library: Mutex<Option<Arc<calmmd_core::core::library::Library>>>,
+    library: Mutex<Libraries>,
 }
 
 impl Services {
@@ -128,15 +136,48 @@ impl Services {
             .library
             .lock()
             .map_err(|_| "The library is unavailable.")?;
-        if let Some(existing) = library.as_ref() {
+        if let Some(existing) = library.opened.as_ref() {
             return Ok(existing.clone());
         }
-        let opened = Arc::new(Library::open(
-            &self.context.data_dir().join("library.lbug"),
-        )?);
-        *library = Some(opened.clone());
+        let default = self.context.data_dir().join("library.lbug");
+        let path = library.paths.first().unwrap_or(&default);
+        if path != &default && !path.is_file() {
+            return Err(format!("Database unavailable: {}", path.display()));
+        }
+        let opened = Arc::new(Library::open(path)?);
+        library.opened = Some(opened.clone());
         self.mcp.set_library(opened.clone());
         Ok(opened)
+    }
+
+    #[cfg(feature = "okfgraph-library")]
+    pub fn library_paths(&self) -> Vec<std::path::PathBuf> {
+        self.library.lock().unwrap().paths.clone()
+    }
+
+    #[cfg(feature = "okfgraph-library")]
+    pub fn activate_library(
+        &self,
+        path: std::path::PathBuf,
+        opened: Arc<calmmd_core::core::library::Library>,
+    ) -> Result<(), String> {
+        let mut libraries = self
+            .library
+            .lock()
+            .map_err(|_| "The library is unavailable.")?;
+        let mut paths = libraries.paths.clone();
+        paths.retain(|p| p != &path);
+        paths.insert(0, path);
+        paths.truncate(10);
+        calmmd_core::kv::write(
+            &self.context,
+            "gpui/library-paths",
+            &serde_json::to_string(&paths).map_err(|e| e.to_string())?,
+        )?;
+        libraries.paths = paths;
+        libraries.opened = Some(opened.clone());
+        self.mcp.set_library(opened);
+        Ok(())
     }
 
     pub async fn start_mcp(&self) -> Result<McpStatus, String> {
@@ -170,7 +211,15 @@ impl Services {
         let mcp = McpManager::new(context.clone(), workspace.clone());
         Self {
             #[cfg(feature = "okfgraph-library")]
-            library: Mutex::new(None),
+            library: Mutex::new(Libraries {
+                paths: calmmd_core::kv::read(&context, "gpui/library-paths")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<Vec<std::path::PathBuf>>(&s).ok())
+                    .filter(|paths| !paths.is_empty())
+                    .unwrap_or_else(|| vec![context.data_dir().join("library.lbug")]),
+                opened: None,
+            }),
             mcp: mcp.clone(),
             workspace,
             autosave,
@@ -251,5 +300,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(created.get("path").and_then(Value::as_str).unwrap());
+    }
+}
+
+#[cfg(all(test, feature = "okfgraph-library"))]
+mod library_switch_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires the OKFGraph native runtime"]
+    fn recent_selection_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let second = dir.path().join("research.lbug");
+        let id;
+        {
+            let services = Services::new(dir.path().into());
+            let first = services.library().unwrap();
+            let db = Arc::new(calmmd_core::core::library::Library::open(&second).unwrap());
+            id = db.id().to_owned();
+            assert_ne!(first.id(), id);
+            services.activate_library(second.clone(), db).unwrap();
+            assert_eq!(services.library().unwrap().id(), id);
+        }
+        let reopened = Services::new(dir.path().into());
+        assert_eq!(
+            reopened.library_paths(),
+            vec![second, dir.path().join("library.lbug")]
+        );
+        assert_eq!(reopened.library().unwrap().id(), id);
     }
 }

@@ -246,7 +246,7 @@ fn app_menus() -> Vec<Menu> {
             MenuItem::action("Open Parent Folder", ParentFolder),
             MenuItem::action("Startup Folder", StartupFolder),
             #[cfg(feature = "okfgraph-library")]
-            MenuItem::action("OKFGraph Library", library::OpenLibrary),
+            MenuItem::action("Database settings", library::OpenLibrary),
             MenuItem::action("Spaces", Spaces),
             MenuItem::separator(),
             MenuItem::action("Save", SaveDocument),
@@ -2238,6 +2238,7 @@ struct SidebarPanel {
     tab: SidebarTab,
     expanded: HashSet<String>,
     collapsed_roots: HashSet<String>,
+    nav_width: Pixels,
     favourites_collapsed: bool,
     selected_source: Option<String>,
     #[cfg(feature = "okfgraph-library")]
@@ -2254,14 +2255,21 @@ enum SidebarTab {
 }
 
 impl SidebarPanel {
+    #[cfg(feature = "okfgraph-library")]
+    fn database_tree(state: &Entity<WorkspaceState>, cx: &mut Context<Self>) -> Entity<database::DatabaseTree> {
+        let database = cx.new(|cx| {
+            cx.observe(state, |_, _, cx| cx.notify()).detach();
+            let mut tree = database::DatabaseTree::new(state.clone());
+            tree.refresh(cx);
+            tree
+        });
+        cx.observe(&database, |_, _, cx| cx.notify()).detach();
+        database
+    }
+
     fn new(state: Entity<WorkspaceState>, cx: &mut Context<Self>) -> Self {
         #[cfg(feature = "okfgraph-library")]
-        let database = cx.new(|cx| {
-            cx.observe(&state, |_, _, cx| cx.notify()).detach();
-            database::DatabaseTree::new(state.clone())
-        });
-        #[cfg(feature = "okfgraph-library")]
-        cx.observe(&database, |_, _, cx| cx.notify()).detach();
+        let database = Self::database_tree(&state,cx);
         Self {
             state,
             focus: panel_focus(cx),
@@ -2271,6 +2279,7 @@ impl SidebarPanel {
             database,
             expanded: HashSet::new(),
             collapsed_roots: HashSet::new(),
+            nav_width: px(0.),
             favourites_collapsed: false,
         }
     }
@@ -2298,51 +2307,58 @@ impl Render for SidebarPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let theme = Theme::global(cx);
-        let sidebar_bg = if theme.mode.is_dark() {
-            rgb(0x1c2028)
-        } else {
-            rgb(0xf5f6f8)
-        };
+        let sidebar_bg = theme.background;
+        let border = theme.border;
         let mut column = div()
             .id("sidebar-content")
             .v_flex()
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll();
-        column = column.child(
-            div().px(px(12.0)).pt(px(10.0)).pb(px(8.0)).child(
-                Button::new("spaces")
-                    .label(
-                        state
-                            .space_name()
-                            .unwrap_or_else(|| tr(cx, "No Space").into()),
-                    )
-                    .ghost()
-                    .w_full()
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(Spaces), cx)),
-            ),
+        let files_header = (self.tab == SidebarTab::Files).then(|| self.files_header(cx));
+        let header = div().px(px(12.0)).pt(px(10.0)).pb(px(8.0)).child(
+            Button::new("spaces")
+                .icon(gpui_kit::assets::IconName::FolderOpen)
+                .label(state.space_name().unwrap_or_else(|| tr(cx, "No Space").into()))
+                .ghost()
+                .w_full()
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(Spaces), cx)),
         );
         let mut nav = div()
             .h_flex()
-            .flex_wrap()
+            .justify_between()
             .items_center()
             .mx(px(10.))
             .mb(px(8.))
             .gap(px(1.));
-        for (tab, id, title) in [
-            (SidebarTab::Files, "side-files", "Filesystem"),
+        let items = [
+            (SidebarTab::Files, "side-files", "Filesystem", tabler!("folder-open")),
             #[cfg(feature = "okfgraph-library")]
-            (SidebarTab::Database, "side-database", "Database"),
-            (SidebarTab::Outline, "side-outline", "Outline"),
-            (SidebarTab::History, "side-history", "History"),
-        ] {
+            (SidebarTab::Database, "side-database", "Database", tabler!("database")),
+            (SidebarTab::Outline, "side-outline", "Outline", tabler!("list-tree")),
+            (SidebarTab::History, "side-history", "History", gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Clock)),
+        ];
+        // Reserve each icon button first, then spend the remaining width on
+        // translated labels in Filesystem, Database, Outline, History order.
+        let mut needed = px(items.len() as f32 * 35.);
+        for (tab, id, title, icon) in items {
+            let label = tr(cx, title);
+            let label_width = _window.text_system().shape_line(label.into(), px(14.), &[TextRun {
+                len: label.len(), font: _window.text_style().font(), color: theme.foreground, background_color: None,
+                underline: None, strikethrough: None,
+            }], None).width;
+            needed += label_width + px(10.);
+            let show_label = self.nav_width >= needed;
             nav = nav.child(
                 Button::new(id)
-                    .label(tr(cx, title))
+                    .icon(icon)
+                    .when(show_label, |b| b.label(label))
+                    .tooltip(tr(cx, title))
+                    .accessibility_label(tr(cx, title))
                     .ghost()
                     .compact()
                     .flex_shrink_0()
-                    .when(self.tab == tab, |button| button.bg(theme.muted))
+                    .when(self.tab == tab, |button| button.bg(theme.accent.opacity(0.16)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tab;
                         #[cfg(feature = "okfgraph-library")]
@@ -2353,7 +2369,22 @@ impl Render for SidebarPanel {
                     })),
             );
         }
-        column = column.child(nav);
+
+        use gpui_kit::base::ElementExt as _;
+        let owner = cx.entity().downgrade();
+        let measured = self.nav_width;
+        let nav = nav.on_prepaint(move |bounds, window, cx| {
+            let width = bounds.size.width;
+            if measured != width {
+                let owner = owner.clone();
+                window.defer(cx, move |_,cx| {
+                    if let Some(owner) = owner.upgrade() {
+                        owner.update(cx, |panel,cx| { if panel.nav_width != width { panel.nav_width = width; cx.notify(); } });
+                    }
+                });
+            }
+        });
+
         #[cfg(feature = "okfgraph-library")]
         if self.tab == SidebarTab::Database {
             column = column.child(self.database.clone());
@@ -2402,6 +2433,7 @@ impl Render for SidebarPanel {
                 }
             }
         } else if self.tab == SidebarTab::Outline {
+            column = column.child(Label::new(tr(cx, "Outline")).px_2().pb_2());
             if let Ok(parsed) = calmmd_core::core::markdown::parse_document(state.text()) {
                 if parsed.headings.is_empty() {
                     column = column.child(div().px(px(12.)).child(
@@ -2425,6 +2457,7 @@ impl Render for SidebarPanel {
                 }
             }
         } else if self.tab == SidebarTab::History {
+            column = column.child(Label::new(tr(cx, "History")).px_2().pb_2());
             #[cfg(feature = "okfgraph-library")]
             if matches!(
                 state.active_ref(),
@@ -2551,43 +2584,11 @@ impl Render for SidebarPanel {
             .v_flex()
             .size_full()
             .bg(sidebar_bg)
+            .child(header)
+            .child(nav)
+            .child(div().mx_2().mb_1().border_t_1().border_color(border))
+            .when_some(files_header, |panel, header| panel.child(header))
             .child(column)
-            .child(
-                div()
-                    .h_flex()
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .gap(px(4.0))
-                    .child(
-                        Button::new("new-document")
-                            .icon(gpui_kit::assets::IconName::FilePlus)
-                            .label(tr(cx, "New"))
-                            .compact()
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(NewDocument), cx)
-                            }),
-                    )
-                    .child(
-                        Button::new("save-document")
-                            .icon(gpui_kit::assets::IconName::Save)
-                            .label(tr(cx, "Save"))
-                            .compact()
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(SaveDocument), cx)
-                            }),
-                    )
-                    .child(
-                        Button::new("open-folder-footer")
-                            .icon(gpui_kit::assets::IconName::FolderPlus)
-                            .label(tr(cx, "Folder"))
-                            .tooltip(tr(cx, "Add Folder"))
-                            .compact()
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(OpenFolder), cx)
-                            }),
-                    ),
-            )
     }
 }
 

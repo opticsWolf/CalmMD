@@ -573,6 +573,8 @@ mod tests {
                 owner: None,
                 untitled_index: 1,
                 path: Some(path.into()),
+                document_ref: None,
+                expected_revision: None,
                 text: "hello".into(),
                 eol: "\n".into(),
                 bom: false,

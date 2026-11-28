@@ -418,6 +418,18 @@ impl<S: crate::core::history::HistoryStore> WorkspaceStore<S> {
         Ok((result, events))
     }
 
+    pub fn duplicate_document(&self, window: &str, source: &str, name: &str) -> Result<(Value, Vec<WorkspaceEventDto>), String> {
+        let source = self.resolve(window, source)?;
+        let parent = dirname(&source);
+        let destination = join_path(&parent, &validate_name(name)?);
+        self.resolve(window, &destination)?;
+        let mut input = fs::File::open(&source).map_err(|e| fsops::describe(&e))?;
+        let mut copy = tempfile::NamedTempFile::new_in(parent).map_err(|e| fsops::describe(&e))?;
+        std::io::copy(&mut input, &mut copy).map_err(|e| fsops::describe(&e))?;
+        copy.persist_noclobber(&destination).map_err(|e| fsops::describe(&e.error))?;
+        Ok((json!({ "path": destination }), vec![WorkspaceEventDto::created(destination, false)]))
+    }
+
     pub fn create_folder(&self, window: &str, folder: Option<&str>, name: &str) -> Result<(Value, Vec<WorkspaceEventDto>), String> {
         let root = self.root_of(window)?;
         let parent = match folder {
@@ -923,6 +935,10 @@ impl WorkspaceRegistry {
         self.act(window, result)
     }
 
+    pub fn duplicate_document(&self, window: &str, source: &str, name: &str) -> Result<Value, String> {
+        self.act(window, self.store.duplicate_document(window, source, name))
+    }
+
     pub fn create_folder(&self, window: &str, folder: Option<&str>, name: &str) -> Result<Value, String> {
         let result = self.store.create_folder(window, folder, name);
         self.act(window, result)
@@ -1037,6 +1053,25 @@ mod tests {
 
     fn store() -> Arc<WorkspaceStore<MemoryStore>> {
         WorkspaceStore::with_history(History::with_store(MemoryStore::default()))
+    }
+
+    #[test]
+    fn duplicating_binary_files_preserves_bytes_and_existing_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let source = join_path(&root, "report.pdf");
+        let bytes = [0, 255, 13, 10, 128];
+        fs::write(&source, bytes).unwrap();
+        let store = store();
+        store.sync("main", WorkspaceSnapshotDto { root: Some(root), documents: Vec::new(), active_document: None }).unwrap();
+        let (copy, events) = store.duplicate_document("main", &source, "copy.pdf").unwrap();
+        let destination = copy["path"].as_str().unwrap();
+        assert_eq!(fs::read(destination).unwrap(), bytes);
+        assert_eq!(events.len(), 1);
+        fs::write(destination, b"existing").unwrap();
+        assert!(store.duplicate_document("main", &source, "copy.pdf").is_err());
+        assert_eq!(fs::read(destination).unwrap(), b"existing");
+        assert!(store.duplicate_document("main", &source, "../outside.pdf").is_err());
     }
 
     #[test]

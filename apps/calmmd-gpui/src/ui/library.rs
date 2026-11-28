@@ -1,13 +1,8 @@
 use super::*;
-use calmmd_core::core::{
-    library::{
-        library_status, Library, ModelFetchProgress, Note, NoteHead, SourceScan, SourceStatus,
-    },
-    workspace::{decode_from_disk, encode_for_disk},
-};
+use calmmd_core::core::library::{Library, ModelFetchProgress, SourceStatus};
 use gpui_kit::{
     assets::IconName,
-    component::{input::EditorState, Icon},
+    component::menu::{DropdownMenu, PopupMenuItem},
 };
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
@@ -16,6 +11,113 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 pub(super) struct OpenLibrary;
 
 pub(super) fn register(cx: &mut App, windows: &WindowList) {
+    let switch_windows = windows.clone();
+    let serial = Rc::new(std::cell::Cell::new(0_u64));
+    cx.on_action(move |action: &SwitchDatabase, cx| {
+        let Some(entry) = active_entry(&switch_windows, cx) else {
+            return;
+        };
+        let switch_windows = switch_windows.clone();
+        let action = action.clone();
+        let serial = serial.clone();
+        after_window_action(cx, entry.handle, move |window, cx| {
+            let current = entry.view.read(cx).services.library_paths()[0].clone();
+            let dialog = || {
+                rfd::FileDialog::new()
+                    .set_parent(&*window)
+                    .set_directory(current.parent().unwrap_or(Path::new(".")))
+                    .add_filter("OKFGraph", &["lbug", "db"])
+            };
+            let path = match &action {
+                SwitchDatabase::Open => dialog().set_title(tr(cx, "Open Database")).pick_file(),
+                SwitchDatabase::Create => dialog()
+                    .set_title(tr(cx, "New Database"))
+                    .set_file_name("notes.lbug")
+                    .save_file(),
+                SwitchDatabase::Recent(path) => Some(path.clone()),
+            };
+            let Some(path) = path else { return };
+            let request = serial.get().wrapping_add(1);
+            serial.set(request);
+            if path == current && path.is_file() && !matches!(action, SwitchDatabase::Create) {
+                return;
+            }
+            let services = entry.view.read(cx).services.clone();
+            let state = entry.view.read(cx).state.clone();
+            let handle = window.window_handle();
+            cx.spawn(async move |cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if matches!(action, SwitchDatabase::Create) {
+                            if path.exists() {
+                                return Err("Choose a new filename for the database.".to_owned());
+                            }
+                        } else if !path.is_file() {
+                            return Err(format!("Database unavailable: {}", path.display()));
+                        }
+                        let db = Arc::new(Library::open(&path)?);
+                        db.notes()?;
+                        Ok((path, db))
+                    })
+                    .await;
+                let _ = handle.update(cx, |_, _, cx| {
+                    if serial.get() != request {
+                        return;
+                    }
+                    let result = result.and_then(|(path, db)| {
+                        let views: Vec<_> = switch_windows
+                            .0
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|e| e.view.clone())
+                            .collect();
+                        for view in &views {
+                            let app = view.read(cx);
+                            #[cfg(feature = "research-agent")]
+                            if app.research.read(cx).working() {
+                                return Err(
+                                    "Finish the current research run before switching databases."
+                                        .into(),
+                                );
+                            }
+                            if app.sidebar.read(cx).database.read(cx).ingesting() {
+                                return Err(
+                                    "Finish the current import before switching databases.".into(),
+                                );
+                            }
+                            if !app
+                                .state
+                                .clone()
+                                .update(cx, |s, cx| s.flush_before_close(cx))
+                            {
+                                return Err(
+                                    "Save pending document changes before switching databases."
+                                        .into(),
+                                );
+                            }
+                        }
+                        services.activate_library(path, db)?;
+                        for view in views {
+                            let app = view.read(cx);
+                            let sidebar = app.sidebar.clone();
+                            app.state.clone().update(cx, |s, cx| s.library_switched(cx));
+                            sidebar.update(cx, |s, cx| {
+                                s.database = SidebarPanel::database_tree(&s.state, cx);
+                                cx.notify();
+                            });
+                        }
+                        Ok(())
+                    });
+                    if let Err(error) = result {
+                        state.update(cx, |s, cx| s.set_message(error, cx));
+                    }
+                });
+            })
+            .detach();
+        });
+    });
     let windows = windows.clone();
     cx.on_action(move |_: &OpenLibrary, cx| {
         let Some(entry) = active_entry(&windows, cx) else {
@@ -27,17 +129,82 @@ pub(super) fn register(cx: &mut App, windows: &WindowList) {
     });
 }
 
-struct Edit {
-    note: Note,
-    input: Entity<EditorState>,
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = calmmd, no_json)]
+pub(super) enum SwitchDatabase {
+    Open,
+    Create,
+    Recent(PathBuf),
+}
+
+pub(super) fn selector(paths: Vec<PathBuf>, cx: &App) -> impl IntoElement {
+    let current = &paths[0];
+    let title = current
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let tooltip = format!("{} · {}", tr(cx, "Switch database"), current.display());
+    div().flex_1().min_w(px(0.)).overflow_hidden().child(
+        Button::new("select-database")
+            .ghost()
+            .compact()
+            .w_full()
+            .min_w(px(0.))
+            .accessibility_label(tr(cx, "Switch database"))
+            .tooltip(tooltip)
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(file_icons::database(cx))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .child(gpui_kit::component::Icon::new(IconName::ChevronDown).size(px(12.))),
+            )
+            .dropdown_menu(move |menu, _, cx| {
+                let mut menu = menu
+                    .menu_with_icon(
+                        tr(cx, "Open Database"),
+                        file_icons::menu_action(IconName::FolderOpen),
+                        Box::new(SwitchDatabase::Open),
+                    )
+                    .menu_with_icon(
+                        tr(cx, "New Database"),
+                        file_icons::menu_action(IconName::FilePlus),
+                        Box::new(SwitchDatabase::Create),
+                    )
+                    .separator();
+                for (i, path) in paths.iter().enumerate() {
+                    let path = path.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(display_path(&path))
+                            .checked(i == 0)
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(SwitchDatabase::Recent(path.clone())),
+                                    cx,
+                                );
+                            }),
+                    );
+                }
+                menu.scrollable(false)
+            }),
+    )
 }
 
 struct Browser {
     library: Arc<Library>,
-    notes: Vec<NoteHead>,
-    scan: Option<SourceScan>,
-    sources: bool,
-    edit: Option<Edit>,
+    path: PathBuf,
     busy: bool,
     message: Option<String>,
     model_progress: Option<ModelFetchProgress>,
@@ -46,7 +213,15 @@ struct Browser {
 type BrowserState = Rc<RefCell<Browser>>;
 
 pub(super) fn open_default(view: &Entity<AppView>, window: &mut Window, cx: &mut App) {
-    open(view.clone(), window, cx);
+    view.update(cx, |app, cx| {
+        app.sidebar_open = true;
+        app.sidebar.update(cx, |sidebar, cx| {
+            sidebar.tab = SidebarTab::Database;
+            cx.notify();
+        });
+        cx.notify();
+    });
+    window.refresh();
 }
 
 fn open(view: Entity<AppView>, window: &mut Window, cx: &mut App) {
@@ -60,18 +235,14 @@ fn open(view: Entity<AppView>, window: &mut Window, cx: &mut App) {
             .background_executor()
             .spawn(async move {
                 let library = services.library()?;
-                let notes = library.notes()?;
-                Ok::<_, String>((library, notes))
+                Ok::<_, String>((library, services.library_paths()[0].clone()))
             })
             .await;
         let _ = handle.update(cx, |_, window, cx| match result {
-            Ok((library, notes)) => {
+            Ok((library, path)) => {
                 let state = Rc::new(RefCell::new(Browser {
                     library,
-                    notes,
-                    scan: None,
-                    sources: false,
-                    edit: None,
+                    path,
                     busy: false,
                     message: None,
                     model_progress: None,
@@ -172,41 +343,7 @@ fn background_inner<T: Send + 'static>(
     .detach();
 }
 
-fn open_note(state: BrowserState, id: String, window: &mut Window, cx: &mut App) {
-    background_with_model(
-        state,
-        window,
-        cx,
-        move |library| library.note(&id),
-        |browser, note, window, cx| {
-            let format = decode_from_disk(&note.markdown);
-            let input = cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language("markdown")
-                    .line_number(true)
-                    .soft_wrap(true)
-                    .default_value(format.text.as_str())
-            });
-            input.read(cx).focus_handle(cx).focus(window, cx);
-            browser.edit = Some(Edit { input, note });
-        },
-    );
-}
-
-fn scan(state: BrowserState, root: PathBuf, window: &mut Window, cx: &mut App) {
-    background(
-        state,
-        window,
-        cx,
-        move |library| library.scan(&root),
-        |browser, scan, _, _| {
-            browser.scan = Some(scan);
-            browser.sources = true;
-        },
-    );
-}
-
-fn status(status: SourceStatus) -> (IconName, &'static str) {
+pub(super) fn status(status: SourceStatus) -> (IconName, &'static str) {
     match status {
         SourceStatus::LibraryOnly => (IconName::Database, "Library only"),
         SourceStatus::DiskOnly => (IconName::FilePlus, "Ready to import"),
@@ -227,137 +364,21 @@ fn show(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let new_name = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, "New library note")));
     window.open_dialog(cx, move |dialog, _, cx| {
         let browser = state.borrow();
-        let mut content = div().v_flex().gap_2().w_full();
-        if let Some(message) = &browser.message {
-            content = content.child(Label::new(crate::locale::message(cx, message)));
-        }
-        if let Some(progress) = &browser.model_progress {
-            content = content.child(model_progress_view(progress, cx));
-        }
-        if browser.busy {
-            content = content.child(Label::new(tr(cx, "Working…")));
-        }
-        if let Some(edit) = &browser.edit {
-            let (save_state, back_state, editor, note, main_editor) = (
-                state.clone(),
-                state.clone(),
-                edit.input.clone(),
-                edit.note.clone(),
-                workspace.clone(),
-            );
-            let library_id = browser.library.id().to_owned();
-            let main_note = edit.note.clone();
-            let open_editor = editor.clone();
-            let modal_original = decode_from_disk(&note.markdown).text;
-            let unsaved_state = state.clone();
-            let title = edit.note.head.virtual_path.clone();
-            content = content
-                .child(Editor::new(&editor).h(px(330.)).disabled(browser.busy))
-                .child(
-                    div()
-                        .h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("open-library-note-in-editor")
-                                .label(tr(cx, "Open in Main Editor"))
-                                .disabled(browser.busy)
-                                .on_click(move |_, window, cx| {
-                                    if open_editor.read(cx).value().as_ref() != modal_original.as_str() {
-                                        unsaved_state.borrow_mut().message = Some(
-                                            "Save this library edit before opening it in the main editor.".into(),
-                                        );
-                                        window.refresh();
-                                        return;
-                                    }
-                                    let library_id = library_id.clone();
-                                    let note = main_note.clone();
-                                    let _ = main_editor.update(cx, |state, cx| {
-                                        state.open_library_note(library_id, note, false, cx)
-                                    });
-                                    window.close_dialog(cx);
-                                }),
-                        )
-                        .child(
-                            Button::new("discard-library-edit")
-                                .label(tr(cx, "Back without saving"))
-                                .disabled(browser.busy)
-                                .on_click(move |_, window, _| {
-                                    let mut browser = back_state.borrow_mut();
-                                    browser.edit = None;
-                                    browser.message = None;
-                                    window.refresh();
-                                }),
-                        )
-                        .child(
-                            Button::new("save-library-edit")
-                                .label(tr(cx, "Save to Library"))
-                                .primary()
-                                .disabled(browser.busy)
-                                .on_click(move |_, window, cx| {
-                                    let raw = editor.read(cx).value();
-                                    let format = decode_from_disk(&note.markdown);
-                                    let markdown = if format.text == raw.as_ref() {
-                                        note.markdown.clone()
-                                    } else {
-                                        encode_for_disk(&raw, &format.eol, format.bom)
-                                    };
-                                    let (id, revision) = (note.head.id.clone(), note.head.revision);
-                                    background_with_model(
-                                        save_state.clone(),
-                                        window,
-                                        cx,
-                                        move |library| library.save(&id, revision, &markdown),
-                                        |browser, saved, _, _| {
-                                            if let Some(scan) = &mut browser.scan {
-                                                scan.update_note_status(&saved);
-                                            }
-                                            if let Some(head) = browser
-                                                .notes
-                                                .iter_mut()
-                                                .find(|head| head.id == saved.id)
-                                            {
-                                                *head = saved;
-                                            }
-                                            browser.edit = None;
-                                            browser.message = Some("Saved to library".into());
-                                        },
-                                    );
-                                }),
-                        ),
-                );
-            return dialog
-                .title(title)
-                .w(px(670.))
-                .keyboard(false)
-                .close_button(false)
-                .overlay_closable(false)
-                .child(content);
-        }
-
-        let tabs = div().h_flex().gap_2().children(
-            [("Library", false), ("Sources", true)]
-                .into_iter()
-                .map(|(label, sources)| {
-                    let state = state.clone();
-                    Button::new(label)
-                        .label(tr(cx, label))
-                        .toggled(browser.sources == sources)
-                        .on_click(move |_, window, _| {
-                            state.borrow_mut().sources = sources;
-                            window.refresh();
-                        })
-                }),
-        );
-        content = content.child(tabs);
-
+        let mut content = div().v_flex().gap_2().w_full()
+            .child(Label::new(tr(cx,"Active database")))
+            .child(display_path(&browser.path))
+            .child(div().my_1().border_t_1().border_color(Theme::global(cx).border))
+            .child(Label::new(tr(cx,"Backup")))
+            .child(tr(cx,"Export one JSON archive with note text, saved revisions, favourites, virtual paths and original file links. Original files are stored separately."));
+        if let Some(message) = &browser.message { content = content.child(Label::new(crate::locale::message(cx,message))); }
+        if let Some(progress) = &browser.model_progress {content = content.child(model_progress_view(progress,cx));}
+        if browser.busy {content = content.child(Label::new(tr(cx,"Working…")));}
         let (backup_state, backup_platform) = (state.clone(), platform.clone());
         let mut backup_actions = div().h_flex().gap_2().child(
             Button::new("export-library-backup")
-                .label(tr(cx, "Export Backup"))
+                .icon(IconName::Download).label(tr(cx, "Export Backup"))
                 .disabled(browser.busy)
                 .on_click(move |_, window, cx| {
                     let Some(path) = backup_platform.save_file("calmmd-library.json") else { return };
@@ -375,7 +396,7 @@ fn show(
             (state.clone(), platform.clone(), workspace.clone());
         backup_actions = backup_actions.child(
             Button::new("restore-library-backup")
-                .label(tr(cx, "Restore Backup"))
+                .icon(IconName::Upload).label(tr(cx, "Restore Backup"))
                 .disabled(browser.busy)
                 .on_click(move |_, window, cx| {
                     let Some(path) = restore_platform.open_library_backup() else { return };
@@ -402,13 +423,10 @@ fn show(
                                             restore_state.clone(),
                                             window,
                                             cx,
-                                            move |library| { library.restore_backup(&path)?; library.notes() },
-                                            move |browser, notes, _, cx| {
-                                                browser.notes = notes;
-                                                browser.scan = None;
-                                                browser.edit = None;
+                                            move |library| library.restore_backup(&path),
+                                            move |browser, (), _, cx| {
                                                 browser.message = Some("Library restored from backup".into());
-                                                after_restore_workspace.update(cx, |state, cx| state.refresh_after_library_restore(cx));
+                                                after_restore_workspace.update(cx, |state, cx| { if state.services().library().is_ok_and(|db|db.id()==browser.library.id()) {state.refresh_after_library_restore(cx);} });
                                             },
                                         );
                                         window.close_dialog(cx);
@@ -419,224 +437,8 @@ fn show(
         );
         content = content.child(backup_actions);
 
-        let mut rows = div()
-            .id("okfgraph-library-rows")
-            .v_flex()
-            .gap_1()
-            .max_h(px(430.))
-            .overflow_y_scroll();
-        if browser.sources {
-            let choose_state = state.clone();
-            let platform = platform.clone();
-            let workspace = workspace.clone();
-            let mut actions = div().h_flex().gap_2().child(
-                Button::new("select-library-source")
-                    .label(tr(cx, "Scan Source Folder…"))
-                    .disabled(browser.busy)
-                    .on_click(move |_, window, cx| {
-                        let active = workspace.read(cx).active_root().map(Path::new);
-                        let picked = platform.open_folder(window, active);
-                        let handle = window.window_handle();
-                        let state = choose_state.clone();
-                        cx.spawn(async move |cx| {
-                            if let Some(root) = picked.await {
-                                let _ = handle
-                                    .update(cx, |_, window, cx| scan(state, root, window, cx));
-                            }
-                        })
-                        .detach();
-                    }),
-            );
-            if let Some(scan_result) = &browser.scan {
-                let scan_state = state.clone();
-                let root = scan_result.root.clone();
-                actions = actions.child(
-                    Button::new("rescan-library-source")
-                        .label(tr(cx, "Rescan"))
-                        .disabled(browser.busy)
-                        .on_click(move |_, window, cx| {
-                            scan(scan_state.clone(), root.clone(), window, cx)
-                        }),
-                );
-                content = content.child(div().text_sm().child(display_path(&scan_result.root)));
-                for warning in &scan_result.warnings {
-                    rows = rows.child(div().text_sm().child(warning.clone()));
-                }
-                let mut group = None;
-                for entry in &scan_result.entries {
-                    let (folder, name) = split_path(&entry.relative_path);
-                    if group != Some(folder) {
-                        rows = rows.child(folder_heading(folder, cx));
-                        group = Some(folder);
-                    }
-                    let (icon, label) = status(entry.status);
-                    let title = name.to_owned();
-                    let open_state = state.clone();
-                    let id = entry.note_id.clone();
-                    let tooltip = entry
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| tr(cx, label).to_owned());
-                    let mut row = div()
-                        .id(SharedString::from(entry.relative_path.clone()))
-                        .h_flex()
-                        .gap_2()
-                        .pl_3()
-                        .child(
-                            Button::new("open-source-mapping")
-                                .icon(icon)
-                                .label(title)
-                                .tooltip(tooltip)
-                                .accessibility_label(format!("{name} · {}", tr(cx, label)))
-                                .ghost()
-                                .disabled(browser.busy || id.is_none())
-                                .on_click(move |_, window, cx| {
-                                    if let Some(id) = &id {
-                                        open_note(open_state.clone(), id.clone(), window, cx);
-                                    }
-                                }),
-                        );
-                    if matches!(
-                        entry.status,
-                        SourceStatus::DiskOnly | SourceStatus::DiskChanged
-                    ) {
-                        let (state, entry, root) =
-                            (state.clone(), entry.clone(), scan_result.root.clone());
-                        row = row.child(
-                            Button::new("ingest-library-source")
-                                .label(tr(cx, "Import"))
-                                .disabled(browser.busy)
-                                .on_click(move |_, window, cx| {
-                                    let (root, entry) = (root.clone(), entry.clone());
-                                    background_with_model(
-                                        state.clone(),
-                                        window,
-                                        cx,
-                                        move |library| {
-                                            library.import(&root, &entry)?;
-                                            Ok((library.notes()?, library.scan(&root)?))
-                                        },
-                                        |browser, (notes, scan), _, _| {
-                                            browser.notes = notes;
-                                            browser.scan = Some(scan);
-                                        },
-                                    );
-                                }),
-                        );
-                    }
-                    rows = rows.child(row);
-                }
-            }
-            content = content.child(actions);
-        } else {
-            let (create_state, input) = (state.clone(), new_name.clone());
-            content = content.child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&new_name)))
-                    .child(
-                        Button::new("new-okfgraph-note")
-                            .label(tr(cx, "Create"))
-                            .disabled(browser.busy)
-                            .on_click(move |_, window, cx| {
-                                let name = input.read(cx).value().to_string();
-                                let input = input.clone();
-                                background_with_model(
-                                    create_state.clone(),
-                                    window,
-                                    cx,
-                                    move |library| {
-                                        library.create_note(&name)?;
-                                        library.notes()
-                                    },
-                                    move |browser, notes, window, cx| {
-                                        browser.notes = notes;
-                                        input.update(cx, |input, cx| {
-                                            input.set_value("", window, cx)
-                                        });
-                                    },
-                                );
-                            }),
-                    ),
-            );
-            let mut group = None;
-            for head in &browser.notes {
-                let (folder, name) = split_path(&head.virtual_path);
-                if group != Some(folder) {
-                    rows = rows.child(folder_heading(folder, cx));
-                    group = Some(folder);
-                }
-                let (state, id) = (state.clone(), head.id.clone());
-                let (icon, label) = status(library_status(head, browser.scan.as_ref()));
-                let favorite_state = state.clone();
-                let favorite_id = head.id.clone();
-                let favorite = !head.favorite;
-                let favorite_label = if head.favorite {
-                    "Remove from Favourites"
-                } else {
-                    "Add to Favourites"
-                };
-                rows = rows.child(
-                    div()
-                        .h_flex()
-                        .pl_3()
-                        .gap_1()
-                        .child(
-                            div().flex_1().child(
-                                Button::new(SharedString::from(head.id.clone()))
-                                    .icon(icon)
-                                    .label(name.to_owned())
-                                    .tooltip(tr(cx, label))
-                                    .accessibility_label(format!("{name} · {}", tr(cx, label)))
-                                    .ghost()
-                                    .disabled(browser.busy)
-                                    .on_click(move |_, window, cx| {
-                                        open_note(state.clone(), id.clone(), window, cx)
-                                    }),
-                            ),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("favorite-{}", head.id)))
-                                .icon(if head.favorite {
-                                    IconName::BookmarkCheck
-                                } else {
-                                    IconName::Bookmark
-                                })
-                                .ghost()
-                                .compact()
-                                .toggled(head.favorite)
-                                .tooltip(tr(cx, favorite_label))
-                                .accessibility_label(format!("{}: {name}", tr(cx, favorite_label)))
-                                .disabled(browser.busy)
-                                .on_click(move |_, window, cx| {
-                                    let id = favorite_id.clone();
-                                    background(
-                                        favorite_state.clone(),
-                                        window,
-                                        cx,
-                                        move |library| library.set_favorite(&id, favorite),
-                                        move |browser, saved, _, _| {
-                                            if let Some(head) = browser.notes.iter_mut().find(|head| head.id == saved.id) {
-                                                head.favorite = saved.favorite;
-                                            }
-                                        },
-                                    );
-                                }),
-                        ),
-                );
-            }
-        }
-
-        dialog
-            .title(tr(cx, "OKFGraph Library"))
-            .w(px(670.))
-            .child(content.child(rows))
+        dialog.title(tr(cx,"Database settings")).w(px(520.)).child(content)
     });
-}
-
-fn split_path(path: &str) -> (&str, &str) {
-    path.rsplit_once('/').unwrap_or(("", path))
 }
 
 pub(super) fn model_progress_view(progress: &ModelFetchProgress, cx: &App) -> impl IntoElement {
@@ -720,21 +522,4 @@ fn display_path(path: &Path) -> String {
         return text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned();
     }
     text.into_owned()
-}
-
-fn folder_heading(folder: &str, cx: &App) -> impl IntoElement {
-    div()
-        .h_flex()
-        .gap_2()
-        .items_center()
-        .text_sm()
-        .child(Icon::new(IconName::FolderOpen).size(px(14.)))
-        .child(
-            if folder.is_empty() {
-                tr(cx, "Source")
-            } else {
-                folder
-            }
-            .to_owned(),
-        )
 }

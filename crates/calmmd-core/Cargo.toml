@@ -7,7 +7,7 @@ rust-version.workspace = true
 description = "CalmMD Rust core services and local MCP server"
 
 [features]
-okfgraph-library = ["dep:okfgraph", "dep:embroider", "dep:hf-hub", "dep:tempfile"]
+okfgraph-library = ["dep:okfgraph", "dep:embroider", "dep:hf-hub"]
 
 [dependencies]
 rmcp = { version = "=3.11.0", features = ["transport-streamable-http-server"] }
@@ -29,7 +29,4 @@ okfgraph = { version = "=0.16.0", optional = true, default-features = false, fea
 embroider = { version = "=0.15.1", optional = true }
 hf-hub = { version = "=1.0.0", optional = true, features = ["blocking", "rustls-tls"] }
 
-tempfile = { version = "3", optional = true }
-
-[dev-dependencies]
 tempfile = "3"

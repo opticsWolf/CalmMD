@@ -4,6 +4,9 @@ use gpui_kit::{assets::IconName, component::Icon};
 
 #[derive(Clone, Copy, PartialEq)]
 enum FileOperation {
+    OpenExternal,
+    #[cfg(feature = "okfgraph-library")]
+    Library(database::Operation),
     Open,
     OpenInTab,
     Bookmark,
@@ -27,6 +30,14 @@ enum FileOperation {
 struct FileAction {
     path: String,
     operation: FileOperation,
+}
+
+#[cfg(feature = "okfgraph-library")]
+pub(super) fn library_action(path: String, operation: database::Operation) -> Box<dyn Action> {
+    Box::new(FileAction {
+        path,
+        operation: FileOperation::Library(operation),
+    })
 }
 
 #[cfg(feature = "okfgraph-library")]
@@ -56,6 +67,8 @@ fn execute(action: FileAction, view: Entity<AppView>, window: &mut Window, cx: &
     let platform = active_view.platform.clone();
     let path = action.path;
     match action.operation {
+        #[cfg(feature = "okfgraph-library")]
+        FileOperation::Library(op) => database::execute(op, path, state, window, cx),
         #[cfg(feature = "okfgraph-library")]
         FileOperation::Ingest => {
             let database = active_view.sidebar.read(cx).database.clone();
@@ -120,6 +133,19 @@ fn execute(action: FileAction, view: Entity<AppView>, window: &mut Window, cx: &
                 state.update(cx, |state, cx| state.set_message(error, cx));
             }
         }
+        FileOperation::OpenExternal => {
+            if file_icons::supported(&path) {
+                let source = state
+                    .read(cx)
+                    .services()
+                    .workspace
+                    .resolve(state.read(cx).window_label(), &path);
+                if let Err(error) = source.and_then(|path| platform.open_original(Path::new(&path)))
+                {
+                    state.update(cx, |s, cx| s.set_message(error, cx));
+                }
+            }
+        }
         FileOperation::CopyPath => platform.copy(&path, cx),
         FileOperation::Rename
         | FileOperation::Duplicate
@@ -132,11 +158,15 @@ fn execute(action: FileAction, view: Entity<AppView>, window: &mut Window, cx: &
                     "Duplicate",
                     "Name",
                     format!(
-                        "{} copy.md",
+                        "{} copy{}",
                         Path::new(&path)
                             .file_stem()
                             .unwrap_or_default()
-                            .to_string_lossy()
+                            .to_string_lossy(),
+                        Path::new(&path)
+                            .extension()
+                            .map(|ext| format!(".{}", ext.to_string_lossy()))
+                            .unwrap_or_default()
                     ),
                 ),
                 FileOperation::Move => ("Move to Folder", "Destination folder", dirname(&path)),
@@ -151,6 +181,9 @@ fn execute(action: FileAction, view: Entity<AppView>, window: &mut Window, cx: &
                 hint,
                 &initial,
                 move |value, _, cx| {
+                    if !state.update(cx, |state, cx| state.flush_before_close(cx)) {
+                        return Err("Could not save pending edits.".into());
+                    }
                     let workspace = &state.read(cx).services().workspace;
                     let label = state.read(cx).window_label();
                     let created = match action.operation {
@@ -159,13 +192,7 @@ fn execute(action: FileAction, view: Entity<AppView>, window: &mut Window, cx: &
                             workspace.move_document(label, &path, value, None)?
                         }
                         FileOperation::Duplicate => {
-                            let source = workspace.read_document(label, &path)?;
-                            workspace.create_document(
-                                label,
-                                Some(&dirname(&path)),
-                                value,
-                                source["text"].as_str(),
-                            )?
+                            workspace.duplicate_document(label, &path, value)?
                         }
                         FileOperation::NewDocument => {
                             workspace.create_document(label, Some(&path), value, None)?
@@ -180,7 +207,11 @@ fn execute(action: FileAction, view: Entity<AppView>, window: &mut Window, cx: &
                         FileOperation::NewDocument | FileOperation::Duplicate
                     ) {
                         if let Some(path) = created["path"].as_str() {
-                            state.update(cx, |state, cx| state.open_document(path, cx));
+                            if calmmd_core::core::paths::is_markdown_path(path)
+                                || viewer::Format::of(path).is_some()
+                            {
+                                state.update(cx, |state, cx| state.open_document(path, cx));
+                            }
                         }
                     }
                     Ok(())
@@ -265,12 +296,17 @@ impl Entry {
         state: &Entity<WorkspaceState>,
         favourites: &HashSet<String>,
         selected_source: Option<&str>,
+        badge: Option<(IconName, &'static str)>,
         cx: &mut Context<SidebarPanel>,
     ) -> AnyElement {
         let path = self.path;
         let name = basename(&path);
         let marked = favourites.contains(&path_key(&path));
-        let root = matches!(self.kind, EntryKind::Folder { root: true, .. });
+        let root = state
+            .read(cx)
+            .folders()
+            .iter()
+            .any(|folder| path_key(folder) == path_key(&path));
         let directory = matches!(self.kind, EntryKind::Folder { .. }) || Path::new(&path).is_dir();
         let favourite = matches!(self.kind, EntryKind::Favourite);
         let can_open = calmmd_core::core::paths::is_markdown_path(&path)
@@ -298,6 +334,22 @@ impl Entry {
             .min_w(px(0.))
             .gap_2()
             .items_center()
+            .when_some(
+                match self.kind {
+                    EntryKind::Folder { open, .. } => Some(open),
+                    _ => None,
+                },
+                |row, open| {
+                    row.child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(13.)),
+                    )
+                },
+            )
             .child(icon)
             .child(
                 div()
@@ -306,7 +358,14 @@ impl Entry {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(name.clone()),
-            );
+            )
+            .when_some(badge, |row, (icon, _)| {
+                row.child(
+                    Icon::new(icon)
+                        .size(px(12.))
+                        .text_color(theme.muted_foreground),
+                )
+            });
         let dragged = (!directory && Path::new(&path).is_file()).then(|| DraggedNote {
             path: path.clone(),
             window: state.read(cx).window_label().to_owned(),
@@ -373,7 +432,10 @@ impl Entry {
             Button::new("entry")
                 .child(caption)
                 .accessibility_label(name)
-                .tooltip(path)
+                .tooltip(badge.map_or_else(
+                    || path.clone(),
+                    |(_, label)| format!("{} - {}", path, tr(cx, label)),
+                ))
                 .custom(entry_variant)
                 .compact()
                 .flex_grow(1.)
@@ -484,20 +546,6 @@ fn context_menu(
             }),
         )
     };
-    #[cfg(feature = "okfgraph-library")]
-    if directory || file_icons::supported(path) {
-        menu = add(
-            menu,
-            if directory {
-                "Ingest Folder"
-            } else {
-                "Ingest File"
-            },
-            IconName::Database,
-            FileOperation::Ingest,
-        )
-        .separator();
-    }
     if directory {
         menu = add(
             menu,
@@ -523,18 +571,42 @@ fn context_menu(
             IconName::SquareArrowOutUpRight,
             FileOperation::OpenInTab,
         );
-        if calmmd_core::core::paths::is_markdown_path(path) {
-            menu = add(menu, "Duplicate", IconName::Copy, FileOperation::Duplicate);
-            menu = add(
-                menu,
-                "Move to Folder",
-                IconName::FolderInput,
-                FileOperation::Move,
-            );
-        }
+    }
+    if !directory {
+        menu = add(
+            menu,
+            "Open in Default App",
+            IconName::ExternalLink,
+            FileOperation::OpenExternal,
+        );
+        menu = add(
+            menu.separator(),
+            "Duplicate",
+            IconName::Copy,
+            FileOperation::Duplicate,
+        );
     }
     if !root {
+        menu = add(
+            menu,
+            "Move to Folder",
+            IconName::FolderInput,
+            FileOperation::Move,
+        );
         menu = add(menu, "Rename", IconName::Pencil, FileOperation::Rename);
+    }
+    #[cfg(feature = "okfgraph-library")]
+    if directory || file_icons::supported(path) {
+        menu = add(
+            menu.separator(),
+            if directory {
+                "Ingest Folder"
+            } else {
+                "Ingest File"
+            },
+            IconName::Database,
+            FileOperation::Ingest,
+        );
     }
     menu = add(
         menu.separator(),
@@ -570,6 +642,96 @@ fn context_menu(
 }
 
 impl SidebarPanel {
+    fn source_badge(&self, path: &str, cx: &App) -> Option<(IconName, &'static str)> {
+        #[cfg(feature = "okfgraph-library")]
+        {
+            self.database.read(cx).source_badge(path)
+        }
+        #[cfg(not(feature = "okfgraph-library"))]
+        {
+            let _ = (path, cx);
+            None
+        }
+    }
+
+    pub(super) fn files_header(&self, cx: &App) -> AnyElement {
+        let roots = self.state.read(cx).folders();
+        let target = self
+            .selected_source
+            .as_ref()
+            .filter(|path| {
+                roots
+                    .iter()
+                    .any(|root| calmmd_core::core::paths::is_within(path, root))
+                    && Path::new(path).exists()
+            })
+            .cloned();
+        let parent = target.as_ref().map(|path| {
+            if Path::new(path).is_dir() {
+                path.clone()
+            } else {
+                dirname(path)
+            }
+        });
+        let header = div()
+            .h_flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .pb_2()
+            .child(file_icons::folder(true, cx))
+            .child(div().flex_1().child(Label::new(tr(cx, "Filesystem"))))
+            .child(
+                Button::new("new-source-note")
+                    .icon(tabler!("file-plus"))
+                    .ghost()
+                    .compact()
+                    .tooltip(tr(cx, "New Document"))
+                    .accessibility_label(tr(cx, "New Document"))
+                    .on_click(move |_, window, cx| {
+                        if let Some(path) = &parent {
+                            window.dispatch_action(
+                                Box::new(FileAction {
+                                    path: path.clone(),
+                                    operation: FileOperation::NewDocument,
+                                }),
+                                cx,
+                            )
+                        } else {
+                            window.dispatch_action(Box::new(NewDocument), cx)
+                        }
+                    }),
+            )
+            .child(
+                Button::new("add-filesystem-root")
+                    .icon(tabler!("folder-plus"))
+                    .ghost()
+                    .compact()
+                    .tooltip(tr(cx, "Add Folder"))
+                    .accessibility_label(tr(cx, "Add Folder"))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenFolder), cx)),
+            );
+        #[cfg(feature = "okfgraph-library")]
+        let header = {
+            let database = self.database.clone();
+            header.child(
+                Button::new("ingest-source-selection")
+                    .icon(tabler!("database"))
+                    .ghost()
+                    .compact()
+                    .tooltip(tr(cx, "Ingest"))
+                    .accessibility_label(tr(cx, "Ingest"))
+                    .disabled(target.is_none() || database.read(cx).busy())
+                    .on_click(move |_, window, cx| {
+                        if let Some(path) = &target {
+                            database.update(cx, |db, cx| db.ingest(path, window, cx));
+                        }
+                    }),
+            )
+        };
+        header.flex_shrink_0().into_any_element()
+    }
+
     pub(super) fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.read(cx);
         let values = state.favourites();
@@ -596,57 +758,6 @@ impl SidebarPanel {
         }
 
         let mut view = div().v_flex();
-        #[cfg(feature = "okfgraph-library")]
-        {
-            let target = self
-                .selected_source
-                .as_deref()
-                .filter(|path| {
-                    roots
-                        .iter()
-                        .any(|root| calmmd_core::core::paths::is_within(path, root))
-                })
-                .map(str::to_owned);
-            let database = self.database.clone();
-            let disabled = target.is_none() || database.read(cx).busy();
-            view = div()
-                .v_flex()
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_1()
-                        .px_2()
-                        .pb_2()
-                        .child(
-                            Button::new("ingest-source-selection")
-                                .icon(IconName::Database)
-                                .label(tr(cx, "Ingest"))
-                                .compact()
-                                .disabled(disabled)
-                                .tooltip(target.clone().unwrap_or_else(|| {
-                                    tr(cx, "Select a source file or folder").to_owned()
-                                }))
-                                .on_click(move |_, window, cx| {
-                                    if let Some(path) = &target {
-                                        database.update(cx, |database, cx| {
-                                            database.ingest(path, window, cx)
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
-                            Button::new("add-filesystem-root")
-                                .icon(IconName::FolderPlus)
-                                .ghost()
-                                .compact()
-                                .tooltip(tr(cx, "Add Folder"))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(OpenFolder), cx)
-                                }),
-                        ),
-                )
-                .child(view);
-        }
         let theme = Theme::global(cx);
         let accent = theme.accent;
         let border = theme.border;
@@ -697,6 +808,7 @@ impl SidebarPanel {
                 if !Path::new(&path).is_dir() && !file_icons::supported(&path) {
                     continue;
                 }
+                let badge = self.source_badge(&path, cx);
                 view = view.child(
                     Entry {
                         path,
@@ -707,6 +819,7 @@ impl SidebarPanel {
                         &self.state,
                         &favourites,
                         self.selected_source.as_deref(),
+                        badge,
                         cx,
                     ),
                 );
@@ -715,19 +828,19 @@ impl SidebarPanel {
         view = view.child(div().mx_2().my_1().border_t_1().border_color(border));
         if entries.is_empty() {
             view = view.child(
-                div().px_3().py_2().child(
-                    Button::new("add-first-folder")
-                        .icon(IconName::FolderPlus)
-                        .label(tr(cx, "Open folder"))
-                        .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenFolder), cx)),
-                ),
+                div()
+                    .px_3()
+                    .py_2()
+                    .child(Label::new(tr(cx, "No open folders"))),
             );
         }
         for entry in entries {
+            let badge = self.source_badge(&entry.path, cx);
             view = view.child(entry.row(
                 &self.state,
                 &favourites,
                 self.selected_source.as_deref(),
+                badge,
                 cx,
             ));
         }

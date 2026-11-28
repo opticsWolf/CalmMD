@@ -399,6 +399,29 @@ impl WorkspaceState {
         &self.tabs
     }
 
+    #[cfg(feature = "okfgraph-library")]
+    pub fn update_library_paths(
+        &mut self, library: &str, notes: &[calmmd_core::core::library::NoteHead], cx: &mut Context<Self>,
+    ) {
+        let active = self.active_tab_key();
+        for head in notes {
+            let key = DocumentRef::library(library, &head.id).key();
+            if !self.tabs.contains(&key) {
+                continue;
+            }
+            self.tab_titles.insert(key.clone(), calmmd_core::core::paths::basename(&head.virtual_path));
+            if Some(&key) == active.as_ref() {
+                self.active = Some(head.virtual_path.clone());
+                if !self.dirty && !self.conflict && self.active_library_revision.is_some_and(|revision| head.revision > revision) {
+                    if let Ok(note) = self.services.library().and_then(|db| db.note(&head.id)) {
+                        self.activate_library_note(library.to_owned(), note, false, cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub fn tab_label(&self, key: &str) -> String {
         self.tab_titles
             .get(key)
@@ -1580,6 +1603,25 @@ impl WorkspaceState {
         self.message = format!("Restored library revision {target_revision}");
         cx.notify();
         Ok(())
+    }
+
+    #[cfg(feature = "okfgraph-library")]
+    pub fn library_switched(&mut self, cx: &mut Context<Self>) {
+        let file_tab = |key: &String| matches!(DocumentRef::from_key(key),DocumentRef::File {..});
+        self.tabs.retain(file_tab);
+        self.closed_tabs.retain(file_tab);
+        self.tab_titles.retain(|key,_| file_tab(key));
+        if matches!(self.active_ref,Some(DocumentRef::Library{..})) {
+            self.active = None;
+            self.active_ref = None;
+            self.active_viewer = None;
+            self.active_library_revision = None;
+            self.library_revisions.clear();
+            self.text = "Select a document, or create a new one.".into();
+            if let Some(next) = self.tabs.last().cloned() {self.open_document(&next,cx);}
+        }
+        self.persist_session_status();
+        cx.notify();
     }
 
     #[cfg(feature = "okfgraph-library")]

@@ -1,17 +1,16 @@
 use super::*;
 use crate::research_agent::{
-    self, AgentEvent, CompactionLevel, CompactionSummary, Provider, ProviderOptions,
+    self, AgentEvent, CompactionLevel, CompactionSummary, OllamaTuning, Provider, ProviderOptions,
 };
 use calmmd_core::core::library::ModelFetchProgress;
 use gpui_kit::{
-    Animation, AnimationExt, BoxShadow, Hsla,
     assets::IconName,
     component::{
-        IndexPath,
         input::{InputEvent, InputState, Textarea, TextareaState},
         select::{Select, SelectEvent, SelectState},
-        Icon,
+        Icon, IndexPath,
     },
+    Animation, AnimationExt, BoxShadow, Hsla,
 };
 use rig_core::providers::ollama;
 use serde::{Deserialize, Serialize};
@@ -99,6 +98,9 @@ struct ModelProfile {
     temperature: f64,
     top_p: f64,
     max_tokens: u64,
+    compaction: Option<CompactionLevel>,
+    local: OllamaTuning,
+    send_sampling: bool,
 }
 
 impl Default for ModelProfile {
@@ -107,6 +109,9 @@ impl Default for ModelProfile {
             temperature: 0.2,
             top_p: 0.9,
             max_tokens: 4096,
+            compaction: None,
+            local: Default::default(),
+            send_sampling: true,
         }
     }
 }
@@ -185,6 +190,20 @@ impl ResearchSettings {
     }
 }
 
+fn endpoint_hint(provider: Provider, cx: &App) -> &'static str {
+    tr(
+        cx,
+        if provider == Provider::OpenAi {
+            "The online provider receives prompts, conversation, attachments, and note excerpts."
+        } else {
+            "The configured Ollama endpoint receives prompts, conversation, attachments, and note excerpts."
+        },
+    )
+}
+
+mod model_config;
+use model_config::{model_picker, model_settings};
+
 fn provider_label(provider: Provider) -> &'static str {
     provider.label()
 }
@@ -200,29 +219,6 @@ fn compaction_level_label(level: CompactionLevel, cx: &App) -> String {
         },
     )
     .to_owned()
-}
-
-fn compaction_level_items(cx: &App) -> Vec<String> {
-    [
-        CompactionLevel::Off,
-        CompactionLevel::Light,
-        CompactionLevel::Balanced,
-        CompactionLevel::Aggressive,
-    ]
-    .into_iter()
-    .map(|level| compaction_level_label(level, cx))
-    .collect()
-}
-
-fn compaction_level_from_label(label: &str, cx: &App) -> Option<CompactionLevel> {
-    [
-        CompactionLevel::Off,
-        CompactionLevel::Light,
-        CompactionLevel::Balanced,
-        CompactionLevel::Aggressive,
-    ]
-    .into_iter()
-    .find(|level| compaction_level_label(*level, cx) == label)
 }
 
 fn provider_from_label(label: &str) -> Option<Provider> {
@@ -423,7 +419,7 @@ fn save_provider_secret(
 fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::{
         Foundation::LocalFree,
-        Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData},
+        Security::Cryptography::{CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB},
     };
     let input = CRYPT_INTEGER_BLOB {
         cbData: plaintext.len() as u32,
@@ -455,7 +451,7 @@ fn dpapi_unprotect(ciphertext: &[u8]) -> Result<String, String> {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+            CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         },
     };
     let input = CRYPT_INTEGER_BLOB {
@@ -511,13 +507,25 @@ fn hex_decode(value: &str) -> Option<Vec<u8>> {
 fn initial_model_catalog(provider: Provider, settings: &ResearchSettings) -> Vec<String> {
     let profile = settings.provider(provider);
     let mut models = profile.model_catalog.clone();
-    models.extend(hf_cached_models());
+
     models.push(profile.selected_model.clone());
-    if provider == Provider::Ollama {
-        models.push("qwen3:8b".into());
-    }
     dedupe_models(&mut models);
     models
+}
+
+async fn discover_models(profile: &ProviderSettings) -> Result<Vec<String>, String> {
+    if profile.id == "ollama" {
+        ollama::OllamaConfig::new()
+            .with_base_url(profile.base_url.clone())
+            .with_api_key(profile.api_key.clone())
+            .client()
+            .list_models()
+            .await
+            .map(|models| models.into_iter().map(|model| model.id).collect())
+            .map_err(|e| e.to_string())
+    } else {
+        fetch_online_models(profile).await
+    }
 }
 
 async fn fetch_online_models(profile: &ProviderSettings) -> Result<Vec<String>, String> {
@@ -578,54 +586,6 @@ async fn fetch_online_models(profile: &ProviderSettings) -> Result<Vec<String>, 
         .map_err(|error| error.to_string())
 }
 
-fn hf_cached_models() -> Vec<String> {
-    let mut roots = Vec::new();
-    for variable in ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"] {
-        if let Some(path) = std::env::var_os(variable).filter(|path| !path.is_empty()) {
-            roots.push(PathBuf::from(path));
-        }
-    }
-    if let Some(home) = std::env::var_os("HF_HOME").filter(|path| !path.is_empty()) {
-        roots.push(PathBuf::from(home).join("hub"));
-    }
-    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|path| !path.is_empty()) {
-        roots.push(PathBuf::from(cache).join("huggingface").join("hub"));
-    }
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home.join(".cache").join("huggingface").join("hub"));
-    }
-    if let Some(home) = std::env::var_os("USERPROFILE").filter(|path| !path.is_empty()) {
-        roots.push(
-            PathBuf::from(home)
-                .join(".cache")
-                .join("huggingface")
-                .join("hub"),
-        );
-    }
-    roots.sort();
-    roots.dedup();
-
-    let mut models = Vec::new();
-    for root in roots {
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        for entry in entries.filter_map(Result::ok) {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let Some(repository) = name.strip_prefix("models--") else {
-                continue;
-            };
-            if entry.path().join("snapshots").is_dir() {
-                models.push(repository.replace("--", "/"));
-            }
-        }
-    }
-    dedupe_models(&mut models);
-    models
-}
-
 fn dedupe_models(models: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
     models.retain(|model| !model.trim().is_empty() && seen.insert(model.clone()));
@@ -670,19 +630,6 @@ fn open_provider_settings(
     };
     let profile =
         current.unwrap_or_else(|| ProviderSettings::online("Online provider", provider_id.clone()));
-    let model_name = if !is_new
-        && panel.read(cx).provider == Provider::OpenAi
-        && panel.read(cx).settings.selected_online_provider_id == provider_id
-    {
-        panel.read(cx).model.read(cx).value().trim().to_owned()
-    } else {
-        profile.selected_model.clone()
-    };
-    let model_profile = profile
-        .model_profiles
-        .get(&model_name)
-        .copied()
-        .unwrap_or_default();
     let provider_name = cx.new(|cx| {
         InputState::new(window, cx)
             .default_value(profile.name.clone())
@@ -708,15 +655,13 @@ fn open_provider_settings(
             },
         ))
     });
-    let temperature = cx
-        .new(|cx| InputState::new(window, cx).default_value(model_profile.temperature.to_string()));
-    let top_p =
-        cx.new(|cx| InputState::new(window, cx).default_value(model_profile.top_p.to_string()));
-    let max_tokens = cx
-        .new(|cx| InputState::new(window, cx).default_value(model_profile.max_tokens.to_string()));
     let clear_key = Rc::new(Cell::new(false));
     let require_session_id = Rc::new(Cell::new(profile.requires_session_id));
+    let show_auth = Rc::new(Cell::new(!profile.api_key.is_empty()));
     let settings_error = Rc::new(RefCell::new(None::<String>));
+    let discovered = Rc::new(RefCell::new(None::<(String, String, Vec<String>)>));
+    let refresh_status = Rc::new(RefCell::new(String::new()));
+    let refreshing = Rc::new(Cell::new(false));
     window.open_dialog(cx, move |dialog, _, cx| {
         let clear_key_button = clear_key.clone();
         let clear_key_label = clear_key.clone();
@@ -730,7 +675,7 @@ fn open_provider_settings(
         let mut body = div()
             .v_flex()
             .gap_3()
-            .w(px(480.))
+            .w_full()
             .child(Label::new(if provider_id == "ollama" {
                 tr(cx, provider_label(Provider::Ollama)).to_owned()
             } else {
@@ -748,7 +693,15 @@ fn open_provider_settings(
                 body.child(Label::new(tr(cx, "Model list URL (optional)")))
                     .child(Input::new(&models_endpoint))
             })
-            .child(Label::new(tr(cx, "API key")))
+            ;
+        if provider_id == "ollama" {
+            let toggle = show_auth.clone();
+            body = body.child(Button::new("ollama-auth").label(tr(cx,"Endpoint authentication")).compact().ghost()
+                .icon(if toggle.get(){IconName::ChevronDown}else{IconName::ChevronRight})
+                .on_click(move |_,window,_|{toggle.set(!toggle.get());window.refresh();}));
+        }
+        if provider_id != "ollama" || show_auth.get() {
+            body = body.child(Label::new(tr(cx, "API key")))
             .child(
                 div()
                     .h_flex()
@@ -769,13 +722,15 @@ fn open_provider_settings(
                             }),
                     ),
             );
+        body=body.child(Label::new(key_persistence).text_sm());
+        }
         if provider_id == "opencode-go" {
             body = body.child(
                 Label::new(tr(cx, "Paste your OpenCode Go API key from the OpenCode Console."))
                     .text_sm(),
             );
         }
-        body = body.child(Label::new(key_persistence).text_sm());
+
         if provider_id != "ollama" {
             body = body.child(
                 Button::new("research-provider-session-id")
@@ -797,15 +752,38 @@ fn open_provider_settings(
                     }),
             );
         }
-        body = body
-            .child(Label::new(format!("{} {model_name}", tr(cx, "Settings for model:"))));
-        for (label, input) in [
-            ("Temperature", &temperature),
-            ("Top P", &top_p),
-            ("Maximum output tokens", &max_tokens),
-        ] {
-            body = body.child(Label::new(tr(cx, label))).child(Input::new(input));
-        }
+        let (url,list_url,key,clear)=(endpoint.clone(),models_endpoint.clone(),api_key.clone(),clear_key.clone());
+        let (catalog,feedback,busy)=(discovered.clone(),refresh_status.clone(),refreshing.clone());
+        let original=profile.clone();
+        let runtime=panel.read(cx).services.runtime_handle().clone();
+        body=body.child(Button::new("provider-refresh").icon(IconName::RefreshCw).label(tr(cx,"Refresh model list"))
+            .disabled(refreshing.get()).on_click(move |_,window,cx|{
+                let mut draft=original.clone();
+                draft.base_url=url.read(cx).value().trim().to_owned();
+                draft.models_endpoint=list_url.read(cx).value().trim().to_owned();
+                let entered=key.read(cx).value();
+                if clear.get() || !entered.trim().is_empty(){draft.api_key=entered.trim().into();}
+                else if draft.base_url!=original.base_url || draft.models_endpoint!=original.models_endpoint {
+                    draft.api_key.clear();
+                }
+                let endpoint=draft.base_url.clone(); let list=draft.models_endpoint.clone();
+                busy.set(true);*feedback.borrow_mut()=tr(cx,"Finding available models…").into();window.refresh();
+                let job=runtime.spawn(async move {discover_models(&draft).await});
+                let (catalog,feedback,busy)=(catalog.clone(),feedback.clone(),busy.clone());
+                let handle=window.window_handle();
+                cx.spawn(async move |cx|{
+                    let result=job.await.map_err(|e|e.to_string()).and_then(|r|r);
+                    let _=handle.update(cx,|_,window,cx|{
+                        busy.set(false);
+                        match result {Ok(models)=>{*feedback.borrow_mut()=format!("{}: {}",tr(cx,"Available models"),models.len());
+                            *catalog.borrow_mut()=Some((endpoint,list,models));}
+                            Err(e)=>*feedback.borrow_mut()=e}
+                        window.refresh();
+                    });
+                }).detach();
+            }));
+        if !refresh_status.borrow().is_empty(){body=body.child(Label::new(refresh_status.borrow().clone()));}
+        let save_catalog=discovered.clone();
         if let Some(error) = settings_error.borrow().as_ref() {
             body = body.child(Label::new(error.clone()));
         }
@@ -814,12 +792,8 @@ fn open_provider_settings(
         let save_endpoint = endpoint.clone();
         let save_models_endpoint = models_endpoint.clone();
         let save_api_key = api_key.clone();
-        let save_temperature = temperature.clone();
-        let save_top_p = top_p.clone();
-        let save_max_tokens = max_tokens.clone();
         let clear_key = clear_key.clone();
         let require_session_id = require_session_id.clone();
-        let save_model_name = model_name.clone();
         let save_provider_id = provider_id.clone();
         let save_is_new = is_new;
         let save_error = settings_error.clone();
@@ -827,9 +801,9 @@ fn open_provider_settings(
             .title(if is_new {
                 tr(cx, "Add Online Provider")
             } else {
-                tr(cx, "Research Provider Settings")
+                tr(cx, if provider_id=="ollama" {"Ollama connection"} else {"Online provider settings"})
             })
-            .child(body)
+            .w(px(520.)).child(div().id("connection-fields").max_h(px(440.)).overflow_y_scroll().child(body))
             .footer(
                 div()
                     .h_flex()
@@ -853,28 +827,13 @@ fn open_provider_settings(
                                 let endpoint = save_endpoint.read(cx).value().trim().to_owned();
                                 let models_endpoint = save_models_endpoint.read(cx).value().trim().to_owned();
                                 let api_key = save_api_key.read(cx).value().trim().to_owned();
-                                let temperature = save_temperature.read(cx).value().parse::<f64>();
-                                let top_p = save_top_p.read(cx).value().parse::<f64>();
-                                let max_tokens = save_max_tokens.read(cx).value().parse::<u64>();
-                                let (Ok(temperature), Ok(top_p), Ok(max_tokens)) =
-                                    (temperature, top_p, max_tokens)
-                                else {
-                                    *save_error.borrow_mut() = Some(
-                                        tr(cx, "Enter valid numeric model settings.").to_owned(),
-                                    );
-                                    window.refresh();
-                                    return;
-                                };
                                 if !(endpoint.starts_with("http://")
                                     || endpoint.starts_with("https://"))
                                     || (!models_endpoint.is_empty()
                                         && !(models_endpoint.starts_with("http://")
                                             || models_endpoint.starts_with("https://")))
-                                    || !(0.0..=2.0).contains(&temperature)
-                                    || !(0.0..=1.0).contains(&top_p)
-                                    || !(1..=1_000_000).contains(&max_tokens)
                                 {
-                                    *save_error.borrow_mut() = Some(tr(cx, "Check the endpoint, model list URL, temperature, Top P, and token limit values.").to_owned());
+                                    *save_error.borrow_mut() = Some(tr(cx, "Enter a valid HTTP or HTTPS endpoint.").to_owned());
                                     window.refresh();
                                     return;
                                 }
@@ -940,6 +899,7 @@ fn open_provider_settings(
                                 };
                                 let result = save_panel.update(cx, |panel, cx| {
                                     if save_is_new {
+                                        panel.cancel_load();
                                         panel.settings.online_providers.push(ProviderSettings::online(
                                             provider_name.clone(),
                                             save_provider_id.clone(),
@@ -958,27 +918,18 @@ fn open_provider_settings(
                                     } else {
                                         provider_name
                                     };
+                                    if endpoint!=profile.base_url || models_endpoint!=profile.models_endpoint { profile.model_catalog.clear(); }
+                                    if let Some((url,list,models))=save_catalog.borrow().as_ref() {
+                                        if *url==endpoint && *list==models_endpoint {profile.model_catalog=models.clone();}
+                                    }
                                     profile.base_url = endpoint;
                                     profile.models_endpoint = models_endpoint;
                                     profile.requires_session_id = require_session_id.get();
-                                    profile.selected_model = save_model_name.clone();
+
                                     if let Some(secret) = new_secret {
                                         profile.api_key = secret;
                                     }
-                                    profile.model_profiles.insert(
-                                        save_model_name.clone(),
-                                        ModelProfile {
-                                            temperature,
-                                            top_p,
-                                            max_tokens,
-                                        },
-                                    );
                                     persist_research_settings(&panel.services, &panel.settings)?;
-                                    if save_is_new {
-                                        panel.model.update(cx, |model, cx| {
-                                            model.set_value(&save_model_name, window, cx)
-                                        });
-                                    }
                                     Ok(())
                                 });
                                 match result {
@@ -999,10 +950,7 @@ fn open_provider_settings(
                                                 panel.provider,
                                                 &panel.settings,
                                             );
-                                            panel.model_select.update(cx, |select, cx| {
-                                                select.set_items(panel.model_catalog.clone(), window, cx);
-                                                select.set_selected_value(&save_model_name, window, cx);
-                                            });
+                                            panel.composer.update(cx,|input,cx|input.set_placeholder(endpoint_hint(panel.provider,cx),window,cx));
                                             panel.set_status(
                                                 if secret_saved {
                                                     tr(cx, "Research settings saved.").to_owned()
@@ -1011,9 +959,7 @@ fn open_provider_settings(
                                                 },
                                                 cx,
                                             );
-                                            if panel.provider == Provider::OpenAi {
-                                                panel.refresh_models(window, cx);
-                                            }
+                                            panel.refresh_models(window, cx);
                                             cx.notify();
                                         });
                                         window.close_dialog(cx);
@@ -1071,10 +1017,11 @@ pub(super) struct ResearchPanel {
     services: Arc<Services>,
     platform: Arc<dyn Platform>,
     composer: Entity<TextareaState>,
-    model: Entity<InputState>,
     provider_select: Entity<SelectState<Vec<String>>>,
-    compaction_select: Entity<SelectState<Vec<String>>>,
-    model_select: Entity<SelectState<Vec<String>>>,
+    load_request: Option<tokio::task::AbortHandle>,
+    loading_model: Option<(String, std::time::Instant)>,
+    load_generation: u64,
+    catalog_generation: u64,
     session_id: String,
     provider: Provider,
     settings: ResearchSettings,
@@ -1092,13 +1039,12 @@ pub(super) struct ResearchPanel {
     allow_new_notes: bool,
     run: Option<tokio::task::JoinHandle<()>>,
     _provider_subscription: gpui_kit::Subscription,
-    _compaction_subscription: gpui_kit::Subscription,
-    _model_subscription: gpui_kit::Subscription,
     _composer_subscription: gpui_kit::Subscription,
 }
 
 impl Drop for ResearchPanel {
     fn drop(&mut self) {
+        self.cancel_load();
         if let Some(run) = self.run.take() {
             run.abort();
         }
@@ -1106,6 +1052,10 @@ impl Drop for ResearchPanel {
 }
 
 impl ResearchPanel {
+    pub(super) fn working(&self) -> bool {
+        self.busy || self.saving
+    }
+
     pub(super) fn new(
         state: Entity<WorkspaceState>,
         services: Arc<Services>,
@@ -1115,12 +1065,6 @@ impl ResearchPanel {
     ) -> Self {
         let settings = load_research_settings(&services);
         let provider = settings.provider;
-        let selected_model = settings.provider(provider).selected_model.clone();
-        let model = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(selected_model.clone())
-                .placeholder(tr(cx, "Model name"))
-        });
         let provider_items = provider_items(&settings, cx);
         let selected_provider = selected_provider_label(&settings, provider, cx);
         let provider_index = provider_items
@@ -1134,53 +1078,26 @@ impl ResearchPanel {
                 cx,
             )
         });
-        let compaction_items = compaction_level_items(cx);
-        let selected_compaction = compaction_level_label(settings.compaction_level, cx);
-        let compaction_index = compaction_items
-            .iter()
-            .position(|value| value == &selected_compaction);
-        let compaction_select = cx.new(|cx| {
-            SelectState::new(
-                compaction_items,
-                compaction_index.map(|index| IndexPath::default().row(index)),
-                window,
-                cx,
-            )
-        });
         let model_catalog = initial_model_catalog(provider, &settings);
-        let model_index = model_catalog
-            .iter()
-            .position(|value| value == &selected_model);
-        let model_select = cx.new(|cx| {
-            SelectState::new(
-                model_catalog.clone(),
-                model_index.map(|index| IndexPath::default().row(index)),
-                window,
-                cx,
-            )
-            .searchable(true)
-        });
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
+                .placeholder(endpoint_hint(provider, cx))
                 .submit_on_enter(true)
                 .default_value("")
         });
         let panel = cx.entity().downgrade();
         let composer_handle = window.window_handle();
-        let composer_subscription = cx.subscribe(
-            &composer,
-            move |_, _, event: &InputEvent, cx| {
-                if !matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                    return;
+        let composer_subscription = cx.subscribe(&composer, move |_, _, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                return;
+            }
+            let panel = panel.clone();
+            after_window_action(cx, composer_handle, move |window, cx| {
+                if let Some(panel) = panel.upgrade() {
+                    panel.update(cx, |panel, cx| panel.start_run(window, cx));
                 }
-                let panel = panel.clone();
-                after_window_action(cx, composer_handle, move |window, cx| {
-                    if let Some(panel) = panel.upgrade() {
-                        panel.update(cx, |panel, cx| panel.start_run(window, cx));
-                    }
-                });
-            },
-        );
+            });
+        });
         let panel = cx.entity().downgrade();
         let provider_select_weak = provider_select.downgrade();
         let provider_handle = window.window_handle();
@@ -1253,87 +1170,16 @@ impl ResearchPanel {
                 });
             },
         );
-        let panel = cx.entity().downgrade();
-        let compaction_select_weak = compaction_select.downgrade();
-        let compaction_handle = window.window_handle();
-        let compaction_subscription = cx.subscribe(
-            &compaction_select,
-            move |_, _, event: &SelectEvent<Vec<String>>, cx| {
-                let SelectEvent::Confirm(Some(selection)) = event else {
-                    return;
-                };
-                let selection = selection.clone();
-                let panel = panel.clone();
-                let selector = compaction_select_weak.clone();
-                after_window_action(cx, compaction_handle, move |window, cx| {
-                    let Some(panel) = panel.upgrade() else { return };
-                    let Some(level) = compaction_level_from_label(&selection, cx) else {
-                        return;
-                    };
-                    panel.update(cx, |panel, cx| {
-                        panel.settings.compaction_level = level;
-                        let _ = persist_research_settings(&panel.services, &panel.settings);
-                        panel.set_status(
-                            format!(
-                                "{} {}",
-                                tr(cx, "Auto-compaction level:"),
-                                compaction_level_label(level, cx)
-                            ),
-                            cx,
-                        );
-                        cx.notify();
-                    });
-                    if let Some(selector) = selector.upgrade() {
-                        let label = compaction_level_label(level, cx);
-                        selector.update(cx, |select, cx| {
-                            select.set_selected_value(&label, window, cx)
-                        });
-                    }
-                });
-            },
-        );
-        let panel = cx.entity().downgrade();
-        let model_select_weak = model_select.downgrade();
-        let model_handle = window.window_handle();
-        let model_subscription = cx.subscribe(
-            &model_select,
-            move |_, _, event: &SelectEvent<Vec<String>>, cx| {
-                let SelectEvent::Confirm(Some(model_name)) = event else {
-                    return;
-                };
-                let model_name = model_name.clone();
-                let panel = panel.clone();
-                let selector = model_select_weak.clone();
-                after_window_action(cx, model_handle, move |window, cx| {
-                    let Some(panel) = panel.upgrade() else { return };
-                    let Some(selector) = selector.upgrade() else {
-                        return;
-                    };
-                    panel.update(cx, |panel, cx| {
-                        panel
-                            .model
-                            .update(cx, |model, cx| model.set_value(&model_name, window, cx));
-                        panel.settings.provider_mut(panel.provider).selected_model =
-                            model_name.clone();
-                        let _ = persist_research_settings(&panel.services, &panel.settings);
-                        panel.clear_status(cx);
-                        cx.notify();
-                    });
-                    selector.update(cx, |select, cx| {
-                        select.set_selected_value(&model_name, window, cx)
-                    });
-                });
-            },
-        );
         let research_panel = Self {
             state,
             services,
             platform,
             composer,
-            model,
             provider_select,
-            compaction_select,
-            model_select,
+            load_request: None,
+            loading_model: None,
+            load_generation: 0,
+            catalog_generation: 0,
             session_id: new_research_session_id(),
             provider,
             settings,
@@ -1351,11 +1197,9 @@ impl ResearchPanel {
             allow_new_notes: false,
             run: None,
             _provider_subscription: provider_subscription,
-            _compaction_subscription: compaction_subscription,
-            _model_subscription: model_subscription,
             _composer_subscription: composer_subscription,
         };
-        if provider == Provider::OpenAi {
+        {
             let entity = cx.entity();
             let handle = window.window_handle();
             cx.spawn(async move |_, cx| {
@@ -1385,16 +1229,17 @@ impl ResearchPanel {
         }
         self.provider = provider;
         self.settings.provider = provider;
-        let selected_model = self.settings.provider(provider).selected_model.clone();
-        self.model
-            .update(cx, |model, cx| model.set_value(&selected_model, window, cx));
-        self.model_catalog = initial_model_catalog(provider, &self.settings);
-        self.model_select.update(cx, |select, cx| {
-            select.set_items(self.model_catalog.clone(), window, cx);
-            select.set_selected_value(&selected_model, window, cx);
+        self.cancel_load();
+        self.composer.update(cx, |input, cx| {
+            input.set_placeholder(endpoint_hint(provider, cx), window, cx)
         });
+        self.model_catalog = initial_model_catalog(provider, &self.settings);
         let _ = persist_research_settings(&self.services, &self.settings);
         self.refresh_models(window, cx);
+        if provider == Provider::Ollama {
+            self.preload(cx);
+        }
+        cx.notify();
     }
 
     fn refresh_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1405,25 +1250,17 @@ impl ResearchPanel {
         } else {
             provider_settings.id.clone()
         };
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
+        let generation = self.catalog_generation;
         let saved_models = provider_settings.model_catalog.clone();
-        let cached_models = hf_cached_models();
+
         let runtime = self.services.runtime_handle().clone();
         let panel = cx.entity();
         let handle = window.window_handle();
         self.set_status(tr(cx, "Finding available models…").to_owned(), cx);
         let request = runtime.spawn(async move {
-            let remote_models = match provider {
-                Provider::Ollama => ollama::OllamaConfig::new()
-                    .with_base_url(provider_settings.base_url)
-                    .with_api_key(provider_settings.api_key)
-                    .client()
-                    .list_models()
-                    .await
-                    .map(|models| models.into_iter().map(|model| model.id).collect::<Vec<_>>())
-                    .map_err(|error| error.to_string()),
-                Provider::OpenAi => fetch_online_models(&provider_settings).await,
-            };
-            (remote_models, cached_models, saved_models)
+            let remote_models = discover_models(&provider_settings).await;
+            (remote_models, saved_models)
         });
         cx.spawn(async move |_, cx| {
             let result = request.await;
@@ -1434,10 +1271,13 @@ impl ResearchPanel {
                     } else {
                         panel.settings.selected_online_provider_id.as_str()
                     };
-                    if panel.provider != provider || current_provider_id != provider_id {
+                    if panel.catalog_generation != generation
+                        || panel.provider != provider
+                        || current_provider_id != provider_id
+                    {
                         return;
                     }
-                    let (remote_models, cached_models, saved_models) = match result {
+                    let (remote_models, saved_models) = match result {
                         Ok(value) => value,
                         Err(error) => {
                             panel.set_status(error.to_string(), cx);
@@ -1450,36 +1290,31 @@ impl ResearchPanel {
                     if remote_error.is_some() {
                         catalog.extend(saved_models);
                     }
-                    catalog.extend(cached_models);
-                    let selected = panel.model.read(cx).value().trim().to_owned();
+
+                    let selected = panel.settings.provider(provider).selected_model.clone();
                     if !selected.is_empty() {
                         catalog.push(selected.clone());
                     }
                     dedupe_models(&mut catalog);
                     if catalog.is_empty() {
                         panel.set_status(
-                            tr(cx, "No models were found in the configured provider or Hugging Face cache.").to_owned(),
+                            tr(cx, "No models were found at this endpoint.").to_owned(),
                             cx,
                         );
                         cx.notify();
                         return;
                     }
                     panel.model_catalog = catalog;
-                    if let Some(profile) = provider_settings_mut_by_id(
-                        &mut panel.settings,
-                        &provider_id,
-                    ) {
+                    if let Some(profile) =
+                        provider_settings_mut_by_id(&mut panel.settings, &provider_id)
+                    {
                         profile.model_catalog = panel.model_catalog.clone();
                     }
-                    panel.model_select.update(cx, |select, cx| {
-                        select.set_items(panel.model_catalog.clone(), window, cx);
-                        select.set_selected_value(&selected, window, cx);
-                    });
                     panel.set_status(
                         match remote_error {
                             Some(error) => format!(
                                 "{}: {error}",
-                                tr(cx, "Provider list unavailable; showing Hugging Face cache and current model")
+                                tr(cx, "Provider list unavailable; showing saved models")
                             ),
                             None => tr(cx, "Model list refreshed.").to_owned(),
                         },
@@ -1502,7 +1337,7 @@ impl ResearchPanel {
         if typed_prompt.is_empty() {
             return;
         }
-        let model_name = self.model.read(cx).value().trim().to_owned();
+        let model_name = self.settings.provider(self.provider).selected_model.clone();
         if model_name.is_empty() {
             self.set_status(tr(cx, "Enter a model name.").to_owned(), cx);
             cx.notify();
@@ -1521,7 +1356,7 @@ impl ResearchPanel {
         };
         let prompt = prompt_attachment
             .as_ref()
-            .map(|(name, _)| format!("Please respond to my attached message, {name}.") )
+            .map(|(name, _)| format!("Please respond to my attached message, {name}."))
             .unwrap_or_else(|| typed_prompt.clone());
         let provider_settings = self.settings.provider(self.provider).clone();
         let model_profile = provider_settings
@@ -1538,7 +1373,11 @@ impl ResearchPanel {
             temperature: model_profile.temperature,
             top_p: model_profile.top_p,
             max_tokens: model_profile.max_tokens,
-            compaction_level: self.settings.compaction_level,
+            compaction_level: model_profile
+                .compaction
+                .unwrap_or(self.settings.compaction_level),
+            local: (self.provider == Provider::Ollama).then_some(model_profile.local),
+            send_sampling: model_profile.send_sampling,
         };
         self.settings.provider_mut(self.provider).selected_model = model_name.clone();
         let _ = persist_research_settings(&self.services, &self.settings);
@@ -1627,7 +1466,10 @@ impl ResearchPanel {
             run.abort();
         }
         self.busy = false;
-        self.set_status(tr(cx, "Stopped. Partial output is preserved.").to_owned(), cx);
+        self.set_status(
+            tr(cx, "Stopped. Partial output is preserved.").to_owned(),
+            cx,
+        );
         cx.notify();
     }
 
@@ -1679,7 +1521,10 @@ impl ResearchPanel {
         if let Some((name, text)) = attachment {
             self.add_attachment(name, text, cx);
         } else {
-            self.set_status(tr(cx, "Open a document before attaching it.").to_owned(), cx);
+            self.set_status(
+                tr(cx, "Open a document before attaching it.").to_owned(),
+                cx,
+            );
             cx.notify();
         }
     }
@@ -1706,16 +1551,21 @@ impl ResearchPanel {
     }
 
     fn add_attachment(&mut self, name: String, text: String, cx: &mut Context<Self>) {
-        let total_bytes = self
-            .attachments
-            .iter()
-            .fold(0usize, |total, item| total.saturating_add(item.size_bytes()));
+        let total_bytes = self.attachments.iter().fold(0usize, |total, item| {
+            total.saturating_add(item.size_bytes())
+        });
         if text.len() > MAX_ATTACHMENT_BYTES {
             self.set_status(tr(cx, "Attachment exceeds the 1 MiB limit.").to_owned(), cx);
         } else if self.attachments.len() >= MAX_ATTACHMENTS {
-            self.set_status(tr(cx, "Remove an attachment before adding another.").to_owned(), cx);
+            self.set_status(
+                tr(cx, "Remove an attachment before adding another.").to_owned(),
+                cx,
+            );
         } else if total_bytes.saturating_add(text.len()) > MAX_TOTAL_ATTACHMENT_BYTES {
-            self.set_status(tr(cx, "Attachments exceed the 16 MiB total limit.").to_owned(), cx);
+            self.set_status(
+                tr(cx, "Attachments exceed the 16 MiB total limit.").to_owned(),
+                cx,
+            );
         } else {
             self.attachments.push(Attachment {
                 name,
@@ -1734,10 +1584,9 @@ impl ResearchPanel {
     }
 
     fn add_image_attachment(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        let total_bytes = self
-            .attachments
-            .iter()
-            .fold(0usize, |total, item| total.saturating_add(item.size_bytes()));
+        let total_bytes = self.attachments.iter().fold(0usize, |total, item| {
+            total.saturating_add(item.size_bytes())
+        });
         let result = if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
             Err(tr(cx, "Image attachment exceeds the 8 MiB limit.").to_owned())
         } else if self.attachments.len() >= MAX_ATTACHMENTS {
@@ -1752,10 +1601,7 @@ impl ResearchPanel {
             Ok(())
         };
         match result {
-            Ok(()) => self.set_status(
-                tr(cx, "Lossless PNG image attached.").to_owned(),
-                cx,
-            ),
+            Ok(()) => self.set_status(tr(cx, "Lossless PNG image attached.").to_owned(), cx),
             Err(message) => self.set_status(message, cx),
         }
         cx.notify();
@@ -1962,7 +1808,10 @@ impl Render for ResearchPanel {
                                 .child(Icon::new(IconName::Paperclip).size(px(13.)))
                                 .child(Label::new(name.clone()).text_sm()),
                         )
-                        .child(Label::new(tr(cx, "Long message attached for this request.")));
+                        .child(Label::new(tr(
+                            cx,
+                            "Long message attached for this request.",
+                        )));
                 } else {
                     bubble = bubble.child(Label::new(message.text.clone()));
                 }
@@ -2021,21 +1870,37 @@ impl Render for ResearchPanel {
                 .py(px(6.))
                 .child(lines)
         });
-        let status_bubble = self.status.clone().map(|status| {
-            div()
-                .id("research-status-bubble")
-                .mx(px(12.))
-                .mb(px(6.))
-                .self_end()
-                .max_w(px(360.))
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
-                .px(px(10.))
-                .py(px(7.))
-                .child(Label::new(status).text_sm().text_color(theme.muted_foreground))
-        });
+        let status_bubble = self
+            .loading_model
+            .as_ref()
+            .map(|(name, start)| {
+                format!(
+                    "{} {} · {} s",
+                    tr(cx, "Loading model"),
+                    name,
+                    start.elapsed().as_secs()
+                )
+            })
+            .or_else(|| self.status.clone())
+            .map(|status| {
+                div()
+                    .id("research-status-bubble")
+                    .mx(px(12.))
+                    .mb(px(6.))
+                    .self_end()
+                    .max_w(px(360.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted)
+                    .px(px(10.))
+                    .py(px(7.))
+                    .child(
+                        Label::new(status)
+                            .text_sm()
+                            .text_color(theme.muted_foreground),
+                    )
+            });
 
         let can_save = !self.busy
             && !self.saving
@@ -2076,30 +1941,39 @@ impl Render for ResearchPanel {
                 }),
             );
         }
+        let active_model = self.settings.provider(self.provider).selected_model.clone();
+        let panel = cx.entity();
         let model_row = div()
             .h_flex()
             .items_center()
-            .gap_2()
-            .child(div().flex_1().child(Input::new(&self.model)))
+            .gap_1()
             .child(
-                Select::new(&self.model_select)
-                    .placeholder(tr(cx, "Choose model"))
-                    .disabled(self.busy)
-                    .w(px(44.)),
+                div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                    Button::new("research-model-settings")
+                        .ghost()
+                        .compact()
+                        .w_full()
+                        .min_w(px(0.))
+                        .disabled(self.busy)
+                        .tooltip(format!("{} · {}", active_model, tr(cx, "Model settings")))
+                        .child(
+                            div()
+                                .w_full()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(active_model.clone()),
+                        )
+                        .on_click(move |_, window, cx| model_settings(panel.clone(), window, cx)),
+                ),
             )
-            .child(
-                Button::new("research-refresh-models")
-                    .icon(IconName::RefreshCw)
-                    .ghost()
-                    .compact()
-                    .disabled(self.busy)
-                    .tooltip(tr(
-                        cx,
-                        "Refresh models from provider and Hugging Face cache",
-                    ))
-                    .accessibility_label(tr(cx, "Refresh model list"))
-                    .on_click(cx.listener(|this, _, window, cx| this.refresh_models(window, cx))),
-            )
+            .child(model_picker(
+                self.model_catalog.clone(),
+                active_model,
+                self.busy,
+                cx.entity(),
+                cx,
+            ))
             .child(
                 Button::new("research-allow-notes")
                     .icon(if self.allow_new_notes {
@@ -2131,23 +2005,6 @@ impl Render for ResearchPanel {
                         this.allow_new_notes = !this.allow_new_notes;
                         cx.notify();
                     })),
-            );
-
-        let compaction_row = div()
-            .h_flex()
-            .items_center()
-            .gap_2()
-            .child(
-                Label::new(tr(cx, "Auto-compaction"))
-                    .text_sm()
-                    .text_color(theme.muted_foreground),
-            )
-            .child(div().flex_1())
-            .child(
-                Select::new(&self.compaction_select)
-                    .placeholder(tr(cx, "Compaction"))
-                    .disabled(self.busy)
-                    .w(px(118.)),
             );
 
         let composer_shell = div()
@@ -2188,7 +2045,12 @@ impl Render for ResearchPanel {
                                                     let number = panel
                                                         .attachments
                                                         .iter()
-                                                        .filter(|item| matches!(item.content, AttachmentContent::Png(_)))
+                                                        .filter(|item| {
+                                                            matches!(
+                                                                item.content,
+                                                                AttachmentContent::Png(_)
+                                                            )
+                                                        })
                                                         .count()
                                                         + 1;
                                                     panel.add_image_attachment(
@@ -2264,24 +2126,11 @@ impl Render for ResearchPanel {
             .p_3()
             .border_t_1()
             .border_color(theme.border)
-            .child(compaction_row)
             .child(model_row)
             .when(!self.attachments.is_empty(), |footer| {
                 footer.child(attachment_chips)
             })
             .child(composer_shell)
-            .child(
-                Label::new(tr(
-                    cx,
-                    if self.provider == Provider::OpenAi {
-                        "The online provider receives prompts, conversation, attachments, and note excerpts."
-                    } else {
-                        "The configured Ollama endpoint receives prompts, conversation, attachments, and note excerpts."
-                    },
-                ))
-                .text_sm()
-                .text_color(theme.muted_foreground),
-            )
             .child(
                 div()
                     .h_flex()
@@ -2345,7 +2194,18 @@ impl Render for ResearchPanel {
                     } else {
                         Button::new("research-send")
                             .icon(IconName::Send)
-                            .primary()
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(theme.accent)
+                                    .foreground(if theme.accent.l < 0.54 {
+                                        rgb(0xffffff).into()
+                                    } else {
+                                        rgb(0x151515).into()
+                                    })
+                                    .hover(theme.accent.opacity(0.86))
+                                    .active(theme.accent),
+                            )
+                            .bg(theme.accent)
                             .compact()
                             .disabled(self.saving)
                             .tooltip(tr(cx, "Send"))

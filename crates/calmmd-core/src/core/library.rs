@@ -181,6 +181,7 @@ impl SourceScan {
 }
 
 pub struct Library {
+    changes: tokio::sync::watch::Sender<()>,
     router: Mutex<Router>,
     id: String,
     model_cache_dir: PathBuf,
@@ -211,6 +212,7 @@ impl Library {
                 .to_string_lossy(),
         );
         Ok(Self {
+            changes: tokio::sync::watch::channel(()).0,
             router: Mutex::new(router),
             id,
             model_cache_dir,
@@ -292,6 +294,20 @@ impl Library {
         run(&router)
     }
 
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    fn with_write_router<T>(
+        &self,
+        run: impl FnOnce(&Router) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let result = self.with_router(run);
+        // A batch restore can commit earlier notes before a later note fails.
+        self.changes.send_replace(());
+        result
+    }
+
     pub fn notes(&self) -> Result<Vec<NoteHead>, String> {
         self.with_router(|router| {
             let mut notes = router
@@ -322,10 +338,15 @@ impl Library {
     /// Export through OKFGraph's public concept inventory; no live database
     /// files or private schema are inspected.
     pub fn backup_bytes(&self) -> Result<Vec<u8>, String> {
-        let mut notes = Vec::new();
-        for head in self.notes()? {
-            notes.push(self.note(&head.id)?);
-        }
+        let notes = self.with_router(|router| {
+            router
+                .store()
+                .export_concepts()
+                .map_err(error)?
+                .iter()
+                .map(|value| read_note(router, &note_head(value)?.id))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
         let payload = BackupPayload { notes };
         let payload_bytes = serde_json::to_vec(&payload).map_err(error)?;
         let archive = BackupFile {
@@ -402,7 +423,7 @@ impl Library {
             return Err("The library backup checksum does not match.".into());
         }
         validate_backup(&archive.payload)?;
-        self.with_router(|router| {
+        self.with_write_router(|router| {
             for note in &archive.payload.notes {
                 ingest_markdown(router, &note.head.id, &note.metadata, &note.markdown)?;
             }
@@ -433,25 +454,27 @@ impl Library {
     }
 
     pub fn create_note(&self, name: &str) -> Result<NoteHead, String> {
-        self.prepare_embedding_model(|_| {})?;
-        let name = with_markdown_ext(&validate_name(name)?);
-        if !is_markdown_path(&name) {
-            return Err("Choose a Markdown filename.".into());
+        self.create_note_in("Inbox", name, "")
+    }
+
+    pub fn create_note_in(
+        &self,
+        folder: &str,
+        name: &str,
+        markdown: &str,
+    ) -> Result<NoteHead, String> {
+        let virtual_path = virtual_note_path(folder, name)?;
+        if markdown.len() > MAX_NOTE_BYTES {
+            return Err("The note exceeds the 4 MiB library limit.".into());
         }
-        let virtual_path = format!("Inbox/{name}");
-        self.with_router(|router| {
-            if router
-                .store()
-                .export_concepts()
-                .map_err(error)?
-                .iter()
-                .map(note_head)
-                .collect::<Result<Vec<_>, _>>()?
-                .iter()
-                .any(|head| path_key(&head.virtual_path).eq_ignore_ascii_case(&virtual_path))
-            {
-                return Err("A library note already uses this name.".into());
-            }
+        self.prepare_embedding_model(|_| {})?;
+        self.with_write_router(|router| {
+            let heads = available_path(router, &virtual_path, None)?;
+            let id = if heads.iter().any(|head| head.id == virtual_path) {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                virtual_path.clone()
+            };
             let mut metadata = Map::new();
             metadata.insert(
                 "title".into(),
@@ -473,13 +496,39 @@ impl Library {
                 "calmmd_revisions".into(),
                 serde_json::to_value(vec![NoteRevision {
                     revision: 1,
-                    markdown: String::new(),
+                    markdown: markdown.into(),
                 }])
                 .map_err(error)?,
             );
-            ingest_markdown(router, &virtual_path, &metadata, "")?;
-            let value = router.get_by_id(&virtual_path).map_err(error)?;
+            ingest_markdown(router, &id, &metadata, markdown)?;
+            let value = router.get_by_id(&id).map_err(error)?;
             note_head(&value)
+        })
+    }
+
+    pub fn relocate_note(&self, id: &str, folder: &str, name: &str) -> Result<NoteHead, String> {
+        let path = virtual_note_path(folder, name)?;
+        self.with_write_router(|router| {
+            available_path(router, &path, Some(id))?;
+            read_note(router, id)?;
+            let mut params = Map::new();
+            params.insert("concept_id".into(), Value::String(id.into()));
+            params.insert("extra".into(), json!({"calmmd_virtual_path": path}));
+            router.call("update", &params).map_err(error)?;
+            note_head(&router.get_by_id(id).map_err(error)?)
+        })
+    }
+
+    pub fn delete_note(&self, id: &str, expected_revision: i64) -> Result<(), String> {
+        self.with_write_router(|router| {
+            if read_note(router, id)?.head.revision != expected_revision {
+                return Err("This note changed. Reopen the menu before deleting it.".into());
+            }
+            let mut params = Map::new();
+            params.insert("concept_id".into(), Value::String(id.into()));
+            params.insert("remove_file".into(), Value::Bool(false));
+            router.call("delete", &params).map_err(error)?;
+            Ok(())
         })
     }
 
@@ -493,7 +542,7 @@ impl Library {
         if markdown.len() > MAX_NOTE_BYTES {
             return Err("The note exceeds the 4 MiB library limit.".into());
         }
-        self.with_router(|router| {
+        self.with_write_router(|router| {
             let current = read_note(router, id)?;
             if current.head.revision != expected_revision {
                 return Err(
@@ -525,7 +574,7 @@ impl Library {
     }
 
     pub fn set_favorite(&self, id: &str, favorite: bool) -> Result<NoteHead, String> {
-        self.with_router(|router| {
+        self.with_write_router(|router| {
             let _current = read_note(router, id)?;
             let mut params = Map::new();
             params.insert("concept_id".into(), Value::String(id.into()));
@@ -690,6 +739,22 @@ impl Library {
         Ok(report)
     }
 
+    /// Recheck only an existing mapping. A missing source or a conflict is a
+    /// status to display, never a request to delete or replace the note.
+    pub fn update_linked_source(&self, note: &NoteHead) -> Result<SourceStatus, String> {
+        let root = Path::new(&note.source_root);
+        let entry = source_entry(
+            note.source_path.clone(),
+            Some(note),
+            source_fingerprint(root, &note.source_path),
+        );
+        if entry.status == SourceStatus::DiskChanged {
+            self.import(root, &entry)?;
+            return Ok(SourceStatus::Matched);
+        }
+        Ok(entry.status)
+    }
+
     pub fn import(&self, root: &Path, entry: &SourceEntry) -> Result<NoteHead, String> {
         self.prepare_embedding_model(|_| {})?;
         self.import_prepared(root, entry)
@@ -745,10 +810,13 @@ impl Library {
             return Err("The source changed during ingestion. Try again.".into());
         }
 
-        self.with_router(|router| {
+        self.with_write_router(|router| {
             let existing = router.store().export_concepts().map_err(error)?
                 .iter().map(note_from_value).collect::<Result<Vec<_>, _>>()?;
             let current = existing.iter().find(|note| note.head.source_root == root_key && source_key(&note.head.source_path) == source_key(&entry.relative_path)).cloned();
+            if entry.note_id.is_some() && current.as_ref().map(|note| &note.head.id) != entry.note_id.as_ref() {
+                return Err("The source mapping changed after the scan.".into());
+            }
             if let Some(current) = &current {
                 if current.head.disk_hash == hash { return Ok(current.head.clone()); }
                 if current.head.revision != current.head.synced_revision {
@@ -1041,6 +1109,19 @@ fn note_from_value(value: &Value) -> Result<Note, String> {
     })
 }
 
+// OKFGraph stores custom properties as strings, even for JSON scalars and arrays.
+// Backups and revisions constructed inside CalmMD can also carry native JSON.
+fn extra_field<T: serde::de::DeserializeOwned>(
+    record: &Map<String, Value>,
+    key: &str,
+) -> Option<T> {
+    let value = record.get(key)?;
+    match value {
+        Value::String(text) => serde_json::from_str(text).ok(),
+        other => serde_json::from_value(other.clone()).ok(),
+    }
+}
+
 fn note_head(value: &Value) -> Result<NoteHead, String> {
     let object = value
         .as_object()
@@ -1057,9 +1138,7 @@ fn note_head(value: &Value) -> Result<NoteHead, String> {
             .and_then(Value::as_str)
             .unwrap_or(&id)
             .to_owned(),
-        revision: object
-            .get("calmmd_revision")
-            .and_then(Value::as_i64)
+        revision: extra_field::<i64>(object, "calmmd_revision")
             .unwrap_or(1)
             .max(1),
         source_root: object
@@ -1077,27 +1156,15 @@ fn note_head(value: &Value) -> Result<NoteHead, String> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-        synced_revision: object
-            .get("calmmd_synced_revision")
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
-        favorite: object
-            .get("calmmd_favorite")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        synced_revision: extra_field(object, "calmmd_synced_revision").unwrap_or(0),
+        favorite: extra_field(object, "calmmd_favorite").unwrap_or(false),
         id,
     })
 }
 
 fn read_revisions(note: &Note) -> Vec<NoteRevision> {
-    let mut revisions: Vec<NoteRevision> = note
-        .metadata
-        .get("calmmd_revisions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|value| serde_json::from_value(value.clone()).ok())
-        .collect();
+    let mut revisions: Vec<NoteRevision> =
+        extra_field(&note.metadata, "calmmd_revisions").unwrap_or_default();
     if !revisions
         .iter()
         .any(|item| item.revision == note.head.revision)
@@ -1330,6 +1397,51 @@ fn valid_relative_source_path(path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
+fn virtual_note_path(folder: &str, name: &str) -> Result<String, String> {
+    let name = with_markdown_ext(&validate_name(name)?);
+    let path = if folder.is_empty() {
+        name
+    } else {
+        let parts = folder
+            .split('/')
+            .map(validate_name)
+            .collect::<Result<Vec<_>, _>>()?;
+        format!("{}/{name}", parts.join("/"))
+    };
+    if !valid_relative_markdown_path(&path) {
+        return Err("Choose a Markdown filename.".into());
+    }
+    Ok(path)
+}
+
+fn available_path(
+    router: &Router,
+    path: &str,
+    except: Option<&str>,
+) -> Result<Vec<NoteHead>, String> {
+    let heads = router
+        .store()
+        .export_concepts()
+        .map_err(error)?
+        .iter()
+        .map(note_head)
+        .collect::<Result<Vec<_>, _>>()?;
+    let target = path.to_lowercase();
+    if heads
+        .iter()
+        .filter(|h| Some(h.id.as_str()) != except)
+        .any(|h| {
+            let existing = h.virtual_path.to_lowercase();
+            existing == target
+                || existing.starts_with(&format!("{target}/"))
+                || target.starts_with(&format!("{existing}/"))
+        })
+    {
+        return Err("A library entry already uses this path.".into());
+    }
+    Ok(heads)
+}
+
 fn valid_relative_markdown_path(path: &str) -> bool {
     is_markdown_path(path) && valid_relative_source_path(path)
 }
@@ -1533,4 +1645,112 @@ impl hf_hub::progress::ProgressHandler for ModelDownloadReporter {
 
 fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
+}
+
+#[cfg(test)]
+mod file_pane_tests {
+    use super::*;
+
+    #[test]
+    fn virtual_paths_accept_nested_folders_and_reject_escapes() {
+        assert_eq!(
+            virtual_note_path("Research/Notes", "Draft").unwrap(),
+            "Research/Notes/Draft.md"
+        );
+        for folder in [
+            "/root",
+            "../escape",
+            "folder//name",
+            "folder/..",
+            "C:/folder",
+        ] {
+            assert!(virtual_note_path(folder, "note").is_err());
+        }
+        assert!(virtual_note_path("", "folder/name").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the OKFGraph embedding model and native runtime"]
+    fn backup_restores_matching_ids_and_leaves_other_notes() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Library::open(&temp.path().join("source.lbug")).unwrap();
+        let note = source
+            .create_note_in("Work", "Plan", "version one")
+            .unwrap();
+        source.save(&note.id, note.revision, "version two").unwrap();
+        source.set_favorite(&note.id, true).unwrap();
+        let file = temp.path().join("backup.json");
+        source.backup_to(&file).unwrap();
+
+        let destination = Library::open(&temp.path().join("destination.lbug")).unwrap();
+        let other = destination.create_note("Keep").unwrap();
+        destination
+            .create_note_in("Work", "Plan", "old destination text")
+            .unwrap();
+        destination.restore_backup(&file).unwrap();
+
+        let restored = destination.note(&note.id).unwrap();
+        assert_eq!(restored.markdown.trim(), "version two");
+        assert_eq!(restored.head.virtual_path, "Work/Plan.md");
+        assert!(restored.head.favorite);
+        assert!(destination
+            .revisions(&note.id)
+            .unwrap()
+            .iter()
+            .any(|r| r.markdown.trim() == "version one"));
+        assert_eq!(destination.notes().unwrap().len(), 2);
+        assert!(destination.note(&other.id).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires the OKFGraph embedding model and native runtime"]
+    fn library_tree_operations_preserve_identity_and_linked_source_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Library::open(&tmp.path().join("notes.lbug")).unwrap();
+        let changes = db.subscribe_changes();
+        let original = db.create_note_in("Inbox", "Draft", "first").unwrap();
+        assert!(changes.has_changed().unwrap());
+        db.relocate_note(&original.id, "Projects/A", "Renamed")
+            .unwrap();
+        let reused = db.create_note("Draft").unwrap();
+        assert_ne!(original.id, reused.id);
+        assert!(db.relocate_note(&original.id, "Inbox", "Draft").is_err());
+        assert_eq!(db.note(&original.id).unwrap().markdown.trim(), "first");
+        db.set_favorite(&original.id, true).unwrap();
+        assert!(db.note(&original.id).unwrap().head.favorite);
+        db.delete_note(&reused.id, reused.revision).unwrap();
+        assert!(!db.notes().unwrap().iter().any(|n| n.id == reused.id));
+        let source = tmp.path().join("source.md");
+        fs::write(&source, "original").unwrap();
+        assert_eq!(
+            db.ingest_selection(tmp.path(), &source, |_| {})
+                .unwrap()
+                .ingested,
+            1
+        );
+        let linked = db
+            .notes()
+            .unwrap()
+            .into_iter()
+            .find(NoteHead::has_original)
+            .unwrap();
+        fs::write(&source, "changed on disk").unwrap();
+        assert_eq!(
+            db.update_linked_source(&linked).unwrap(),
+            SourceStatus::Matched
+        );
+        let latest = db.note(&linked.id).unwrap();
+        assert_eq!(latest.markdown.trim(), "changed on disk");
+        let edited = db
+            .save(&linked.id, latest.head.revision, "changed in library")
+            .unwrap();
+        fs::write(&source, "another disk edit").unwrap();
+        assert_eq!(
+            db.update_linked_source(&edited).unwrap(),
+            SourceStatus::Conflict
+        );
+        assert!(db.delete_note(&linked.id, latest.head.revision).is_err());
+        db.delete_note(&linked.id, edited.revision).unwrap();
+        assert_eq!(fs::read_to_string(source).unwrap(), "another disk edit");
+    }
 }
