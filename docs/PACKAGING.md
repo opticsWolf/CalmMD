@@ -1,7 +1,6 @@
 # Packaging the GPUI Kit app
 
-The default desktop binary is `calmmd-gpui`. The Tauri shell remains available for one compatibility
-release through `npm run app:dev:legacy` and `npm run app:build:legacy`.
+The desktop binary is `calmmd-gpui`; there is no webview shell any more.
 
 ## Local build
 

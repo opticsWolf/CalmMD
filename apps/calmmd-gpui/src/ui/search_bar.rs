@@ -3,7 +3,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         input::InputEvent,
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::PopupMenuItem,
     },
 };
 use regex::{Regex, RegexBuilder};
@@ -142,6 +142,26 @@ impl SearchBar {
             cancel: Arc::new(AtomicBool::new(false)),
             _query_events: query_events,
             _state_changes: state_changes,
+        }
+    }
+
+    pub fn is_visible(&self, cx: &App) -> bool {
+        self.open
+            && !(self.scope == Scope::Document && self.state.read(cx).active_viewer().is_some())
+    }
+
+    pub fn toggle(&mut self, scope: Option<Scope>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_visible(cx) {
+            self.close(window, cx);
+        } else {
+            let scope = scope.unwrap_or(self.scope);
+            let scope = if scope == Scope::Document && self.state.read(cx).active_viewer().is_some()
+            {
+                Scope::Folders
+            } else {
+                scope
+            };
+            self.open(Some(scope), window, cx);
         }
     }
 
@@ -364,9 +384,7 @@ impl Drop for SearchBar {
 impl Render for SearchBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div().id("find-bar").v_flex().w_full().flex_shrink_0();
-        if !self.open
-            || (self.scope == Scope::Document && self.state.read(cx).active_viewer().is_some())
-        {
+        if !self.is_visible(cx) {
             return panel;
         }
         let entity = cx.entity().downgrade();
@@ -375,7 +393,7 @@ impl Render for SearchBar {
             .label(tr(cx, scope.label()))
             .icon(IconName::ChevronDown)
             .compact()
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
+            .floating_dropdown_aligned(Anchor::BottomLeft, move |mut menu, _, cx| {
                 for choice in [Scope::Document, Scope::Folders, Scope::Database] {
                     let entity = entity.clone();
                     menu = menu.item(
@@ -399,7 +417,7 @@ impl Render for SearchBar {
             .label(tr(cx, "Options"))
             .icon(IconName::ChevronDown)
             .compact()
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
+            .floating_dropdown_aligned(Anchor::BottomLeft, move |mut menu, _, cx| {
                 for (label, enabled, toggle) in [
                     ("Match Case", options.case_sensitive, 0),
                     ("Whole Words", options.whole_words, 1),

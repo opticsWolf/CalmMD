@@ -44,6 +44,17 @@ files while CalmMD has them open.
 | Export | `calmmd_export_pdf`, `calmmd_export_html` |
 | Summarise / make a guide | `calmmd_summarize`, `calmmd_follow_up_guide` prompts, then `calmmd_write_document` |
 | Group notes into subfolders | `calmmd_organize_folder` prompt, then `calmmd_apply_organization` |
+| Notes stored in the library | `calmmd_library_list`, `calmmd_library_read`, `calmmd_library_write` |
+| Search the graph by meaning | `okf_search`, then `okf_read` |
+| Follow links around a concept | `okf_traverse` |
+| Add to / edit / retire graph content | `okf_ingest`, `okf_update`, `okf_supersede` — ask first |
+| Remove graph content | `okf_delete` — soft delete, ask first |
+
+The `okf_*` tools are OKFGraph's own operations, served by the same endpoint — do not wire a second
+MCP server for the database. They answer with OKFGraph's envelope
+(`{ok, op, data, warnings, error}`), so check `ok` before reading `data`. `okf_search` finds concepts
+by meaning and returns concept ids; `calmmd_search` finds literal text in the open folder. A failed
+operation is still a normal tool result with `ok: false`.
 
 Read-only resources are also available:
 
@@ -58,6 +69,7 @@ Use tools for writes; resources cannot edit.
 
 - Paths may be absolute or relative to the folder open in CalmMD. Prefer relative paths.
 - `..` and paths outside the root are rejected. There is no sandbox escape.
+- `okf_ingest`'s `md_path`/`pdf_path` and `okf_export_*`'s `output_dir` are resolved the same way.
 - All tools except `calmmd_status` accept optional `windowLabel` and `spaceId`.
 - With no target, the call goes to the window labelled `main`.
 - Use `calmmd_windows` to find valid labels and Space ids before targeting another window.

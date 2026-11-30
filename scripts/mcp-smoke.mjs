@@ -106,7 +106,12 @@ await check('initialize + notifications/initialized', async () => 'session ' + s
 
 await check('tools/list', async () => {
   const { parsed } = await post({ jsonrpc: '2.0', id: nextId++, method: 'tools/list', params: {} });
-  return parsed.result.tools.length + ' tools';
+  const names = parsed.result.tools.map((t) => t.name);
+  for (const name of ['calmmd_status', 'okf_search', 'okf_read', 'okf_traverse', 'okf_delete']) {
+    if (!names.includes(name)) throw new Error(`${name} missing`);
+  }
+  if (names.length !== 33) throw new Error(`expected 33 tools, got ${names.length}`);
+  return names.length + ' tools';
 });
 
 await check('prompts/list', async () => {
@@ -201,6 +206,40 @@ await check('calmmd_export_pdf', async () => {
 });
 
 await check('calmmd_trash_document', async () => tool('calmmd_trash_document', { path: 'note-20.md', confirm: true }));
+
+// OKFGraph graph tools. A build without the okfgraph-library feature still lists them; every call
+// then reports that the library is unavailable, so those checks report a skip instead of a failure.
+const noGraph = /does not include the OKFGraph library|has not been initialized/i;
+await check('okf_read unknown id returns a failed envelope', async () => {
+  try {
+    const r = await tool('okf_read', { concept_id: 'no-such-concept' });
+    if (r.ok !== false) throw new Error('expected ok: false');
+    if (r.op !== 'read') throw new Error('envelope is missing the op name');
+    return (r.error?.code ?? 'error') + ' envelope';
+  } catch (e) {
+    if (noGraph.test(e.message)) return 'skipped: ' + e.message.slice(0, 40);
+    throw e;
+  }
+});
+await check('okf_traverse from an unknown node returns a failed envelope', async () => {
+  try {
+    const r = await tool('okf_traverse', { start_id: 'no-such-concept', depth: 1 });
+    if (r.ok !== false) throw new Error('expected ok: false');
+    return 'traverse envelope';
+  } catch (e) {
+    if (noGraph.test(e.message)) return 'skipped: ' + e.message.slice(0, 40);
+    throw e;
+  }
+});
+await check('okf_export_bundle rejects a path outside the root', async () => {
+  try {
+    await tool('okf_export_bundle', { output_dir: '../escaped-bundle' });
+  } catch (e) {
+    if (!/outside|reject|sandbox|may not contain/i.test(e.message)) throw e;
+    return 'rejected: ' + e.message.slice(0, 60);
+  }
+  throw new Error('escaped the open folder');
+});
 
 await check('resource calmmd://status', async () => (await resource('calmmd://status')).slice(0, 60).replace(/\s+/g, ' '));
 await check('resource calmmd://windows', async () => (await resource('calmmd://windows')).slice(0, 60).replace(/\s+/g, ' '));

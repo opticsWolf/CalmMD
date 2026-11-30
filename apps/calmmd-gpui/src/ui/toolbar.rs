@@ -126,7 +126,7 @@ pub(super) fn row(id: &'static str, border: Hsla) -> Stateful<Div> {
         .id(id)
         .h_flex()
         .items_center()
-        .h(px(38.))
+        .h(rems(2.375))
         .flex_shrink_0()
         .border_b_1()
         .border_color(border)
@@ -144,22 +144,40 @@ pub(super) fn separator(border: Hsla) -> Div {
         .bg(border)
 }
 
-pub(super) fn render(items: &[String], border: Hsla, cx: &App) -> impl IntoElement {
+pub(super) fn render(
+    items: &[String],
+    border: Hsla,
+    search_bar: &Entity<search_bar::SearchBar>,
+    cx: &App,
+) -> impl IntoElement {
     let mut row = row("format-toolbar", border);
+    let search_active = search_bar.read(cx).is_visible(cx);
     for id in items {
         if id == SEPARATOR {
             row = row.child(separator(border));
         } else if let Some(tool) = find(id) {
             let action = tool.action;
+            let search = (tool.id == "find").then(|| search_bar.clone());
             row = row.child(
                 Button::new(tool.id)
                     .icon(tool.icon)
                     .accessibility_label(tr(cx, tool.label))
                     .tooltip(tr(cx, tool.label))
                     .ghost()
+                    .when(search.is_some(), |button| {
+                        search_toggle_button(button, search_active, cx)
+                    })
                     .compact()
                     .flex_shrink_0()
-                    .on_click(move |_, window, cx| window.dispatch_action(action(), cx)),
+                    .on_click(move |_, window, cx| {
+                        if let Some(bar) = &search {
+                            bar.update(cx, |bar, cx| {
+                                bar.toggle(Some(search_bar::Scope::Document), window, cx)
+                            });
+                        } else {
+                            window.dispatch_action(action(), cx);
+                        }
+                    }),
             );
         }
     }
@@ -177,7 +195,9 @@ pub(super) fn render(items: &[String], border: Hsla, cx: &App) -> impl IntoEleme
 
 pub(super) fn customize(view: Entity<AppView>, window: &mut Window, cx: &mut App) {
     let items = Rc::new(RefCell::new(view.read(cx).toolbar_items.clone()));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let placement = DialogPlacement::near(window);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let dialog = placement.apply(dialog, window.rem_size() * 28., px(520.), window, cx);
         let mut ordered = div()
             .id("toolbar-order")
             .v_flex()

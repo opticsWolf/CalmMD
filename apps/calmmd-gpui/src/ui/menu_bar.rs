@@ -2,20 +2,25 @@ use super::*;
 use gpui_kit::{
     assets::IconName,
     component::{
-        Sizable,
         button::{Button, ButtonVariants},
-        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+        menu::{PopupMenu, PopupMenuItem},
+        Sizable,
     },
 };
 
 /// In-window menu bar with click-triggered dropdowns and GPUI Kit icons.
 pub(super) struct MenuBar {
     menus: Vec<OwnedMenu>,
+    state: Entity<WorkspaceState>,
 }
 
 impl MenuBar {
-    pub(super) fn new(menus: Vec<OwnedMenu>, cx: &mut App) -> Entity<Self> {
-        cx.new(|_| Self { menus })
+    pub(super) fn new(
+        menus: Vec<OwnedMenu>,
+        state: Entity<WorkspaceState>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|_| Self { menus, state })
     }
 
     pub(super) fn reload(&mut self, menus: Vec<OwnedMenu>, cx: &mut Context<Self>) {
@@ -30,14 +35,15 @@ impl Render for MenuBar {
         for (index, menu) in self.menus.iter().enumerate() {
             let title = menu.name.clone();
             let items = menu.items.clone();
+            let state = self.state.clone();
             let trigger = Button::new(("app-menu", index))
                 .small()
                 .py_0p5()
                 .compact()
                 .ghost()
                 .label(title);
-            row = row.child(trigger.dropdown_menu(move |menu, window, cx| {
-                build_items(menu, items.clone(), window, cx).scrollable(false)
+            row = row.child(trigger.floating_dropdown(move |menu, window, cx| {
+                build_items(menu, items.clone(), &state, window, cx).scrollable(false)
             }));
         }
         row
@@ -47,11 +53,30 @@ impl Render for MenuBar {
 fn build_items(
     mut popup: PopupMenu,
     items: Vec<OwnedMenuItem>,
+    state: &Entity<WorkspaceState>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     for item in items {
         popup = match item {
+            OwnedMenuItem::Action { action, .. } if action.as_any().is::<ChooseLanguage>() => {
+                let state = state.clone();
+                popup.submenu_with_icon(
+                    Some(IconName::Languages.into()),
+                    tr(cx, "Spelling Language"),
+                    window,
+                    cx,
+                    move |menu, _, cx| spelling_menu(menu, &state, cx),
+                )
+            }
+            OwnedMenuItem::Action { action, .. } if action.as_any().is::<Appearance>() => popup
+                .submenu_with_icon(
+                    Some(IconName::Palette.into()),
+                    tr(cx, "Appearance"),
+                    window,
+                    cx,
+                    appearance_menu,
+                ),
             OwnedMenuItem::Action {
                 name,
                 action,
@@ -68,13 +93,16 @@ fn build_items(
             OwnedMenuItem::Separator => popup.separator(),
             OwnedMenuItem::Submenu(submenu) => {
                 let submenu_items = submenu.items.clone();
+                let state = state.clone();
                 let icon = icon_for_submenu(submenu.name.as_ref());
                 popup.submenu_with_icon(
                     Some(icon.into()),
                     submenu.name,
                     window,
                     cx,
-                    move |popup, window, cx| build_items(popup, submenu_items.clone(), window, cx),
+                    move |popup, window, cx| {
+                        build_items(popup, submenu_items.clone(), &state, window, cx)
+                    },
                 )
             }
             OwnedMenuItem::SystemMenu(_) => popup,
@@ -121,6 +149,9 @@ fn icon_for_action(action: &dyn Action) -> IconName {
     icon!(CloseFolder, FolderX);
     icon!(ExportPdf, FileDown);
     icon!(ExportHtml, FileCode);
+    icon!(ExportDocx, FileDown);
+    icon!(ExportXlsx, FileDown);
+    icon!(ExportPptx, FileDown);
     icon!(CopyHtml, CodeXml);
     icon!(StartMcp, Network);
     icon!(StopMcp, Network);

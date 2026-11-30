@@ -14,7 +14,7 @@ use gpui_kit::base::Disableable as _;
 use gpui_kit::{base::StyledExt, prelude::FluentBuilder};
 use gpui_kit::{
     component::{
-        WindowExt as _,
+        Sizable as _, WindowExt as _,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         dock::{BasePanel, Panel, PanelEvent},
         global_state::GlobalState,
@@ -77,6 +77,9 @@ gpui_kit::actions!(
         SaveVersion,
         RevealDocument,
         ExportHtml,
+        ExportDocx,
+        ExportXlsx,
+        ExportPptx,
         ExportPdf,
         CopyHtml,
         StartMcp,
@@ -120,6 +123,7 @@ gpui_kit::actions!(
         ViewSplit,
         ViewPreview,
         ToggleResearch,
+        ToggleResearchHistory,
         ChooseLanguage,
         InterfaceLanguage,
         About,
@@ -129,6 +133,7 @@ gpui_kit::actions!(
 );
 
 mod marker;
+mod office;
 mod search_bar;
 mod document_view;
 #[cfg(feature = "okfgraph-library")]
@@ -141,6 +146,8 @@ macro_rules! tabler {
 }
 
 mod file_icons;
+mod floating;
+use floating::FloatingDropdown;
 mod files;
 #[cfg(feature = "okfgraph-library")]
 mod library;
@@ -168,6 +175,19 @@ fn navigation_action_variant(cx: &App) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
         .hover(accent.opacity(0.14))
         .active(accent.opacity(0.22))
+}
+
+fn search_toggle_button(button: Button, active: bool, cx: &App) -> Button {
+    let theme = Theme::global(cx);
+    button.custom(navigation_action_variant(cx))
+        .toggled(active)
+        .when(active, |button| {
+            button.primary().bg(theme.accent).text_color(on_accent(theme.accent))
+        })
+}
+
+fn on_accent(color: Hsla) -> Hsla {
+    if color.l < 0.55 { gpui_kit::rgb(0xffffff).into() } else { gpui_kit::rgb(0x151515).into() }
 }
 
 const LINE_NUMBERS_KEY: &str = "gpui/line-numbers";
@@ -357,6 +377,9 @@ fn export_menu() -> MenuItem {
     MenuItem::submenu(Menu::new("Export").items([
         MenuItem::action("PDF...", ExportPdf),
         MenuItem::action("HTML...", ExportHtml),
+        MenuItem::action("Word (.docx)…", ExportDocx),
+        MenuItem::action("Excel (.xlsx)…", ExportXlsx),
+        MenuItem::action("PowerPoint (.pptx)…", ExportPptx),
         MenuItem::action("Copy HTML", CopyHtml),
     ]))
 }
@@ -450,6 +473,19 @@ fn register_actions(
             };
             let _ = entry.view.update(cx, |view, cx| {
                 view.research_open = !view.research_open;
+                cx.notify();
+            });
+        });
+        let research_windows = windows.clone();
+        cx.on_action(move |_: &ToggleResearchHistory, cx| {
+            let Some(entry) = active_entry(&research_windows, cx) else {
+                return;
+            };
+            let _ = entry.view.update(cx, |view, cx| {
+                view.research_history_open = !view.research_history_open;
+                if view.research_history_open {
+                    view.research.update(cx, |panel, cx| panel.refresh_chat_list(cx));
+                }
                 cx.notify();
             });
         });
@@ -606,13 +642,16 @@ fn register_actions(
         }
     });
 
+    office::register::<ExportDocx>(&windows, "docx", cx);
+    office::register::<ExportXlsx>(&windows, "xlsx", cx);
+    office::register::<ExportPptx>(&windows, "pptx", cx);
     let html_windows = windows.clone();
     cx.on_action(move |_: &ExportHtml, cx| {
         let Some(entry) = active_entry(&html_windows, cx) else {
             return;
         };
         after_window_action(cx, entry.handle, move |window, cx| {
-            parity::export_options(entry.view, window, cx, false)
+            parity::export_options(entry.view, window, cx, false, None)
         });
     });
     let pdf_windows = windows.clone();
@@ -621,7 +660,7 @@ fn register_actions(
             return;
         };
         after_window_action(cx, entry.handle, move |window, cx| {
-            parity::export_options(entry.view, window, cx, true)
+            parity::export_options(entry.view, window, cx, true, None)
         });
     });
 
@@ -1113,10 +1152,8 @@ fn register_actions(
         let Some(entry) = active_entry(&language_windows, cx) else {
             return;
         };
-        let state = entry.view.read(cx).state.clone();
-        after_window_action(cx, entry.handle, move |window, cx| {
-            open_language_dialog(state, window, cx)
-        });
+        let status = entry.view.read(cx).status.clone();
+        status.update(cx, |status, cx| status.open_menu(StatusMenu::Spelling, cx));
     });
     cx.on_action(|_: &About, cx| {
         rfd::MessageDialog::new()
@@ -1158,7 +1195,8 @@ fn register_actions(
     let appearance_windows = windows.clone();
     cx.on_action(move |_: &Appearance, cx| {
         if let Some(entry) = active_entry(&appearance_windows, cx) {
-            after_window_action(cx, entry.handle, |window, cx| appearance_dialog(window, cx));
+            let status = entry.view.read(cx).status.clone();
+            status.update(cx, |status, cx| status.open_menu(StatusMenu::Appearance, cx));
         }
     });
     let interface_windows = windows.clone();
@@ -1294,6 +1332,8 @@ pub struct AppView {
     sidebar_open: bool,
     #[cfg(feature = "research-agent")]
     research_open: bool,
+    #[cfg(feature = "research-agent")]
+    research_history_open: bool,
     toolbar_visible: bool,
     toolbar_items: Vec<String>,
     images_in_root: bool,
@@ -1336,7 +1376,7 @@ impl AppView {
         #[cfg(not(target_os = "macos"))]
         let menus: Vec<_> = localized_menus(cx).into_iter().map(Menu::owned).collect();
         #[cfg(not(target_os = "macos"))]
-        let menu = menu_bar::MenuBar::new(menus, cx);
+        let menu = menu_bar::MenuBar::new(menus, state.clone(), cx);
         let sidebar = cx.new(|cx| {
             cx.observe(&state, |_, _, cx| cx.notify()).detach();
             SidebarPanel::new(state.clone(), cx)
@@ -1355,6 +1395,15 @@ impl AppView {
         });
         let owner = cx.entity().downgrade();
         let search_bar = cx.new(|cx| search_bar::SearchBar::new(owner, state.clone(), window, cx));
+        cx.observe(&search_bar, {
+            let last_visible = std::cell::Cell::new(false);
+            move |_, bar, cx| {
+                let visible = bar.read(cx).is_visible(cx);
+                if last_visible.replace(visible) != visible {
+                    cx.notify();
+                }
+            }
+        }).detach();
         let source_input = editor.read(cx).editor.input.clone();
         cx.observe(&source_input, |_, _, cx| cx.notify()).detach();
         cx.observe(&document_view, |_, _, cx| cx.notify()).detach();
@@ -1373,6 +1422,12 @@ impl AppView {
                 cx,
             )
         });
+        #[cfg(feature = "research-agent")]
+        cx.observe(&research, |view, _, cx| {
+            if view.research_history_open {
+                cx.notify();
+            }
+        }).detach();
 
         let toolbar_items = toolbar::load(state.read(cx));
         let images_in_root = calmmd_core::kv::read(state.read(cx).context(), "gpui/image-location")
@@ -1398,6 +1453,8 @@ impl AppView {
             sidebar_open: true,
             #[cfg(feature = "research-agent")]
             research_open: false,
+            #[cfg(feature = "research-agent")]
+            research_history_open: false,
             toolbar_visible: true,
             toolbar_items,
             images_in_root,
@@ -1495,7 +1552,7 @@ impl Render for AppView {
         let root = root.when(!titlebar::can_fit_menus(window), |root| {
             root.child(
                 div()
-                    .h(px(28.0))
+                    .h(rems(1.75))
                     .flex_shrink_0()
                     .bg(background)
                     .child(self.menu.clone()),
@@ -1506,7 +1563,7 @@ impl Render for AppView {
             .h_flex()
             .items_center()
             .gap_1()
-            .h(px(38.))
+            .h(rems(2.375))
             .flex_shrink_0()
             .border_b_1()
             .border_color(border)
@@ -1540,9 +1597,10 @@ impl Render for AppView {
                     )
                     .child(
                         Button::new(ElementId::Name(format!("close-tab:{close_path}").into()))
-                            .label("×")
+                            .icon(gpui_kit::assets::IconName::X)
+                            .mr(px(3.))
                             .custom(navigation_action_variant(cx))
-                            .compact()
+                            .small()
                             .tooltip(tr(cx, "Close Tab"))
                             .accessibility_label(tr(cx, "Close Tab"))
                             .on_click(move |_, _, cx| {
@@ -1595,7 +1653,7 @@ impl Render for AppView {
             .size_full()
             .child(tabs)
             .when(!read_only && self.toolbar_visible, |main| {
-                main.child(toolbar::render(&self.toolbar_items, border, cx))
+                main.child(toolbar::render(&self.toolbar_items, border, &self.search_bar, cx))
             })
             .children(diagram_tools)
             .child(div().flex_1().min_h(px(0.)).child(panes))
@@ -1630,6 +1688,24 @@ impl Render for AppView {
         };
         #[cfg(not(feature = "research-agent"))]
         let body = workspace_layout;
+        #[cfg(feature = "research-agent")]
+        let body = if self.research_history_open {
+            self.research.update(cx, |panel, cx| panel.sync_scope(window, cx));
+            let view = cx.entity().downgrade();
+            let history = research::history::render(&self.research, window, cx, move |chat, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.research_open = true;
+                    view.research.update(cx, |panel, cx| panel.open_chat(chat, window, cx));
+                    cx.notify();
+                });
+            });
+            h_resizable("research-history-columns")
+                .child(resizable_panel().child(body))
+                .child(resizable_panel().size(px(256.)).size_range(px(194.)..px(420.)).fixed().child(history))
+                .into_any_element()
+        } else {
+            body
+        };
         root.can_drop(|value, _, _| value.downcast_ref::<ExternalPaths>().is_some())
             .on_drop::<ExternalPaths>(move |paths, _, cx| {
                 let values: Vec<Value> = paths
@@ -1705,83 +1781,93 @@ fn active_entry(windows: &WindowList, cx: &App) -> Option<WindowEntry> {
         })
 }
 
-fn open_language_dialog(state: Entity<WorkspaceState>, window: &mut Window, cx: &mut App) {
-    let dictionaries = match calmmd_core::core::spell::dictionaries(state.read(cx).context()) {
-        Ok(dictionaries) => dictionaries,
-        Err(error) => {
-            state.update(cx, |state, cx| state.set_message(error, cx));
-            return;
-        }
-    };
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let selected = state.read(cx).spell_language();
-        let mut choices = div()
-            .id("spelling-languages")
-            .v_flex()
-            .gap_1()
-            .max_h(px(320.))
-            .overflow_y_scroll();
-        for dictionary in dictionaries
-            .iter()
-            .filter(|dictionary| dictionary.installed)
-        {
-            let Some(language) = dictionary.languages.first().cloned() else {
-                continue;
-            };
-            let state = state.clone();
-            let is_selected = selected == Some(&language);
-            let label = if is_selected {
-                format!("{} ({})", dictionary.label, tr(cx, "selected"))
-            } else {
-                dictionary.label.clone()
-            };
-            choices = choices.child(
-                Button::new(ElementId::Name(dictionary.id.clone().into()))
-                    .label(label)
-                    .on_click(move |_, window, cx| {
-                        state.update(cx, |state, cx| {
-                            state.set_spell_language(Some(language.clone()), cx)
-                        });
-                        window.close_dialog(cx);
-                    }),
-            );
-        }
-        let state = state.clone();
-        dialog
-            .title(tr(cx, "Spelling Language"))
-            .child(choices)
-            .footer(
-                Button::new("disable-spelling")
-                    .label(tr(cx, "Turn off spell check"))
-                    .on_click(move |_, window, cx| {
-                        state.update(cx, |state, cx| state.set_spell_language(None, cx));
-                        window.close_dialog(cx);
-                    }),
-            )
-    });
+struct DialogPlacement {
+    origin: Point<Pixels>,
+    entrance: gpui_kit::base::TransitionState<f32>,
+    started: std::cell::Cell<bool>,
 }
 
-fn appearance_dialog(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, cx| {
-        let selected = theme::selected(cx);
-        let column = |dark| {
-            div().v_flex().flex_1().gap_1().children(
-                theme::PALETTES.iter().filter(move |entry| entry.2 == dark).map(
-                    |&(id, label, _)| {
-                        Button::new(id).label(label).compact()
-                            .when(selected == id, |button| button.primary())
-                            .on_click(move |_, window, cx| {
-                                theme::choose(cx, id);
-                                window.close_dialog(cx);
-                            })
-                    },
-                ),
-            )
-        };
-        dialog.title(tr(cx, "Appearance"))
-            .child(div().h_flex().items_start().gap_3().child(column(false)).child(column(true)))
+impl DialogPlacement {
+    fn near(window: &Window) -> Self {
+        Self {
+            origin: window.mouse_position(),
+            entrance: Default::default(),
+            started: Default::default(),
+        }
+    }
 
-    });
+    fn apply(
+        &self,
+        dialog: gpui_kit::component::dialog::Dialog,
+        width: Pixels,
+        height: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> gpui_kit::component::dialog::Dialog {
+        use gpui_kit::component::dialog::DialogEntrance;
+
+        let viewport = window.viewport_size();
+        let margin = px(16.);
+        let width = width.min((viewport.width - 2. * margin).max(px(0.)));
+        let (left, top, direction) = dialog_position(viewport, self.origin, width, height, margin);
+
+        let motion = gpui_kit::base::Transition::new(std::time::Duration::from_millis(180));
+        if !self.started.replace(true) {
+            self.entrance.sample(0., motion.clone(), window, cx);
+        }
+        let progress = self.entrance.sample(1., motion, window, cx).value;
+        dialog
+            .w(width)
+            .entrance(DialogEntrance::Fade)
+            .margin_top(top)
+            .relative()
+            .left(left)
+            .top(window.rem_size() * direction * (1. - progress))
+    }
+}
+
+fn dialog_position(
+    viewport: Size<Pixels>,
+    origin: Point<Pixels>,
+    width: Pixels,
+    height: Pixels,
+    margin: Pixels,
+) -> (Pixels, Pixels, f32) {
+    let column_width = viewport.width / 3.;
+    let center = if origin.x < column_width {
+        column_width / 2.
+    } else if origin.x >= column_width * 2. {
+        viewport.width - column_width / 2.
+    } else {
+        viewport.width / 2.
+    };
+    let max_left = (viewport.width - width - margin).max(margin);
+    let left = (center - width / 2.).clamp(margin, max_left);
+    let centered_left = (viewport.width - width) / 2.;
+    let from_bottom = origin.y >= viewport.height / 2.;
+    let top = if from_bottom {
+        origin.y - height - margin
+    } else {
+        origin.y + margin
+    };
+    (left - centered_left, top.max(margin), if from_bottom { 1. } else { -1. })
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::dialog_position;
+    use gpui_kit::{point, px, size};
+
+    #[test]
+    fn dialogs_follow_the_launcher_column_and_enter_from_its_side() {
+        let viewport = size(px(1200.), px(800.));
+        let position = |x, y| {
+            dialog_position(viewport, point(px(x), px(y)), px(400.), px(300.), px(16.))
+        };
+        assert_eq!(position(40., 40.), (px(-384.), px(56.), -1.));
+        assert_eq!(position(600., 40.), (px(0.), px(56.), -1.));
+        assert_eq!(position(1160., 760.), (px(384.), px(444.), 1.));
+    }
 }
 
 fn interface_language_dialog(
@@ -1852,16 +1938,10 @@ fn set_interface_language(
     window.close_dialog(cx);
 }
 
-fn export_document(view: &Entity<AppView>, pdf: bool, options: Value, cover: Value, cx: &mut App) {
+fn export_document(view: &Entity<AppView>, note: &office::ExportNote, pdf: bool, options: Value, cover: Value, cx: &mut App) {
     let state = view.read(cx).state.clone();
-    let document = state.read(cx);
-    let Some(path) = document.active().map(str::to_owned) else {
-        state.update(cx, |state, cx| {
-            state.set_message("Open a document before exporting".into(), cx)
-        });
-        return;
-    };
-    let text = document.text().to_owned();
+    let path = note.path.clone();
+    let text = note.text.clone();
     let extension = if pdf { "pdf" } else { "html" };
     let name = Path::new(&path)
         .with_extension(extension)
@@ -2655,7 +2735,7 @@ impl Render for EditorPanel {
             .when(self.state.read(cx).active().is_some(), |pane| {
                 pane.child(
                     Editor::new(&self.editor.input)
-                        .text_size(px(18. * self.zoom))
+                        .text_size(rems(1.125 * self.zoom))
                         .h(gpui_kit::relative(1.0)),
                 )
             })
@@ -2716,15 +2796,22 @@ impl Render for PreviewPanel {
             .size_full()
             .px(px(36.0))
             .pt(px(38.0))
-            .text_size(px(18. * self.zoom))
+            .text_size(rems(1.125 * self.zoom))
             .font_family("Georgia")
             .child(view)
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusMenu {
+    Spelling,
+    Appearance,
+}
+
 struct StatusPanel {
     state: Entity<WorkspaceState>,
     focus: FocusHandle,
+    open_menu: Option<StatusMenu>,
 }
 
 impl StatusPanel {
@@ -2732,8 +2819,147 @@ impl StatusPanel {
         Self {
             state,
             focus: panel_focus(cx),
+            open_menu: None,
         }
     }
+
+    fn open_menu(&mut self, menu: StatusMenu, cx: &mut Context<Self>) {
+        self.open_menu = Some(menu);
+        cx.notify();
+    }
+
+    fn reflect_menu(&mut self, menu: StatusMenu, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.open_menu(menu, cx);
+        } else if self.open_menu == Some(menu) {
+            self.open_menu = None;
+            cx.notify();
+        }
+    }
+
+    fn spelling_dropdown(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let state = self.state.clone();
+        let status = cx.entity().downgrade();
+        let button_label = state.read(cx).spell_language().map(str::to_owned)
+            .unwrap_or_else(|| tr(cx, "Spelling off").into());
+        Button::new("cycle-spell")
+            .small()
+            .ghost()
+            .tooltip(tr(cx, "Spelling Language"))
+            .accessibility_label(tr(cx, "Spelling Language"))
+            .child(floating::trigger_label(button_label))
+            .floating_dropdown_aligned(Anchor::BottomRight, move |menu, _, cx| {
+                spelling_menu(menu, &state, cx)
+            })
+            .open(self.open_menu == Some(StatusMenu::Spelling))
+            .on_open_change(move |open, _, cx| {
+                let _ = status.update(cx, |status, cx| status.reflect_menu(StatusMenu::Spelling, *open, cx));
+            })
+    }
+
+    fn appearance_dropdown(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        use gpui_kit::{assets::IconName, component::Icon};
+
+        let status = cx.entity().downgrade();
+        Button::new("toggle-theme")
+            .tooltip(tr(cx, "Appearance"))
+            .accessibility_label(tr(cx, "Appearance"))
+            .small()
+            .ghost()
+            .child(
+                div().h_flex().items_center().gap_1()
+                    .child(Icon::new(IconName::Palette).small())
+                    .child(Icon::new(IconName::ChevronDown).xsmall()),
+            )
+            .floating_dropdown_aligned(Anchor::BottomRight, appearance_menu)
+            .open(self.open_menu == Some(StatusMenu::Appearance))
+            .on_open_change(move |open, _, cx| {
+                let _ = status.update(cx, |status, cx| {
+                    status.reflect_menu(StatusMenu::Appearance, *open, cx)
+                });
+            })
+    }
+}
+
+fn spelling_menu(mut menu: PopupMenu, state: &Entity<WorkspaceState>, cx: &App) -> PopupMenu {
+    use gpui_kit::component::menu::PopupMenuItem;
+
+    let dictionaries = match calmmd_core::core::spell::dictionaries(state.read(cx).context()) {
+        Ok(dictionaries) => dictionaries,
+        Err(error) => return menu.label(crate::locale::message(cx, &error)),
+    };
+    let selected = state.read(cx).spell_language();
+    for dictionary in dictionaries.into_iter().filter(|dictionary| dictionary.installed) {
+        if let Some(language) = dictionary.languages.first().cloned() {
+            let state = state.clone();
+            menu = menu.item(
+                PopupMenuItem::new(dictionary.label)
+                    .checked(selected == Some(language.as_str()))
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |state, cx| state.set_spell_language(Some(language.clone()), cx));
+                    }),
+            );
+        }
+    }
+    let state = state.clone();
+    menu.separator().item(
+        PopupMenuItem::new(tr(cx, "Turn off spell check"))
+            .checked(selected.is_none())
+            .on_click(move |_, _, cx| {
+                state.update(cx, |state, cx| state.set_spell_language(None, cx))
+            }),
+    ).scrollable(true)
+}
+
+fn appearance_menu(menu: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
+    use gpui_kit::component::{menu::PopupMenuItem, slider::{Slider, SliderEvent, SliderState}};
+
+    let slider = PopupMenuItem::element(|window, cx| {
+        let state = window.use_keyed_state("appearance-scale", cx, |window, cx| {
+            let slider = cx.new(|cx| SliderState::new()
+                .min(theme::MIN_TEXT_SCALE as f32)
+                .max(theme::MAX_TEXT_SCALE as f32)
+                .step(5.)
+                .default_value(theme::text_scale(cx) as f32));
+            let subscription = window.subscribe(&slider, cx, |_, event, _, cx| {
+                match event {
+                    SliderEvent::Change(value) => theme::set_text_scale(cx, value.start() as u32),
+                    SliderEvent::Release(_) => theme::save_text_scale(cx),
+                }
+            });
+            (slider, subscription)
+        });
+        div()
+            .id("appearance-scale-control")
+            .v_flex()
+            .w(rems(14.))
+            .gap_1()
+            .py_1()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(div().h_flex().justify_between()
+                .child(Label::new(tr(cx, "Text size")))
+                .child(Label::new(format!("{}%", theme::text_scale(cx)))))
+            .child(Slider::new(&state.read(cx).0).accessibility_label(tr(cx, "Text size")))
+    });
+
+    let selected = theme::selected(cx);
+    let mut menu = menu.item(slider).separator();
+    for dark in [false, true] {
+        if dark {
+            menu = menu.separator();
+        }
+        for &(id, label, _) in theme::PALETTES.iter().filter(|entry| entry.2 == dark) {
+            menu = menu.item(PopupMenuItem::element(move |_, cx| {
+                div().h_flex().items_center().gap_2()
+                    .children(theme::swatches(id, dark).into_iter().map(|color| {
+                        div().size(px(10.)).rounded_full().border_1()
+                            .border_color(Theme::global(cx).border).bg(color)
+                    }))
+                    .child(label)
+            }).checked(selected == id).on_click(move |_, _, cx| theme::choose(cx, id)));
+        }
+    }
+    menu.scrollable(false)
 }
 
 impl EventEmitter<PanelEvent> for StatusPanel {}
@@ -2757,6 +2983,8 @@ impl Panel for StatusPanel {
 impl Render for StatusPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
+        let conflict = state.conflict();
+        let missing_file = state.missing_conflict_file();
         let text = state.text();
         let words = text.split_whitespace().count();
         let chars = text.chars().count();
@@ -2778,31 +3006,28 @@ impl Render for StatusPanel {
                 _ => "Saved",
             }
         };
-        let mut row = div()
+        let message = crate::locale::message(cx, state.message());
+        let mut right = div()
             .h_flex()
+            .flex_shrink_0()
             .items_center()
             .gap(px(12.0))
-            .px(px(10.0))
-            .size_full()
-            .child(Label::new(tr(cx, save_status)))
             .child(
-                Label::new(crate::locale::message(cx, state.message()))
-                    .text_color(Theme::global(cx).muted_foreground),
+                Label::new(format!(
+                    "{words} {}  ·  {chars} {}  ·  {lines} {}",
+                    tr(cx, "words"),
+                    tr(cx, "characters"),
+                    tr(cx, "lines")
+                ))
+                .whitespace_nowrap(),
             )
-            .child(div().flex_1())
-            .child(Label::new(format!(
-                "{words} {}  ·  {chars} {}  ·  {lines} {}",
-                tr(cx, "words"),
-                tr(cx, "characters"),
-                tr(cx, "lines")
-            )))
             .child(
                 Button::new("line-number-toggle")
                     .icon(gpui_kit::assets::IconName::ListOrdered)
                     .accessibility_label(tr(cx, "Line Numbers"))
                     .tooltip(tr(cx, "Line Numbers"))
                     .ghost()
-                    .compact()
+                    .small()
                     .when(line_numbers(cx), |button| {
                         button.bg(Theme::global(cx).selection)
                     })
@@ -2810,40 +3035,22 @@ impl Render for StatusPanel {
                         window.dispatch_action(Box::new(ToggleLineNumbers), cx)
                     }),
             )
-            .child(
-                Button::new("cycle-spell")
-                    .label(
-                        state
-                            .spell_language()
-                            .unwrap_or(tr(cx, "Spelling off"))
-                            .to_owned(),
-                    )
-                    .ghost()
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ChooseLanguage), cx)),
-            )
-            .child(
-                Button::new("toggle-theme")
-                    .icon(gpui_kit::assets::IconName::Palette)
-                    .accessibility_label(tr(cx, "Appearance"))
-                    .tooltip(tr(cx, "Appearance"))
-                    .compact()
-                    .ghost()
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(Appearance), cx)),
-            );
-        if state.conflict() {
-            row = row
+            .child(self.spelling_dropdown(cx))
+            .child(self.appearance_dropdown(cx));
+        if conflict {
+            right = right
                 .child(
-                    Button::new("keep-mine")
+                    Button::new("keep-mine").small()
                         .label(tr(cx, "Keep mine"))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(KeepMine), cx);
                         }),
                 )
                 .child(
-                    Button::new("load-theirs")
+                    Button::new("load-theirs").small()
                         .label(tr(
                             cx,
-                            if state.missing_conflict_file() {
+                            if missing_file {
                                 "Discard draft"
                             } else {
                                 "Load theirs"
@@ -2854,7 +3061,23 @@ impl Render for StatusPanel {
                         }),
                 );
         }
-        row
+        div()
+            .h_flex()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(10.0))
+            .size_full()
+            .child(Label::new(tr(cx, save_status)).flex_shrink_0().whitespace_nowrap())
+            .child(
+                Label::new(message)
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(Theme::global(cx).muted_foreground),
+            )
+            .child(right)
     }
 }
 

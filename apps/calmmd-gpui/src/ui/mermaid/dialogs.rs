@@ -1,13 +1,6 @@
 use super::*;
 use crate::diagrams::{self, DiagramType, Graph};
-use gpui_kit::{
-    assets::IconName,
-    component::{
-        input::EditorState,
-        select::{Select, SelectState},
-        IndexPath,
-    },
-};
+use gpui_kit::{assets::IconName, component::input::EditorState};
 use std::{
     cell::{Cell, RefCell},
     ops::Range,
@@ -209,59 +202,48 @@ pub(super) fn add_nodes(target: Target, window: &mut Window, cx: &mut App) {
     });
 }
 
-type NodeSelect = Entity<SelectState<Vec<String>>>;
-
 struct Connections {
     source: RefCell<String>,
-    from: NodeSelect,
-    to: NodeSelect,
+    from: RefCell<String>,
+    to: RefCell<String>,
     label: Entity<InputState>,
     selected: Cell<Option<usize>>,
-    ids: Vec<String>,
+    nodes: Vec<(String, String)>,
     error: RefCell<Option<String>>,
 }
 
 impl Connections {
     fn new(source: String, graph: &Graph, window: &mut Window, cx: &mut App) -> Self {
-        let names = graph
+        let nodes = graph
             .nodes
             .iter()
             .map(|node| {
-                if node.id == node.label {
+                let name = if node.id == node.label {
                     node.id.clone()
                 } else {
                     format!("{} ({})", node.label, node.id)
-                }
+                };
+                (node.id.clone(), name)
             })
-            .collect::<Vec<_>>();
-        let from = cx.new(|cx| SelectState::new(names.clone(), None, window, cx).searchable(true));
-        let to = cx.new(|cx| SelectState::new(names, None, window, cx).searchable(true));
+            .collect();
         let label = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(cx, "Connection label (optional)"))
         });
         Self {
             source: RefCell::new(source),
-            from,
-            to,
+            from: RefCell::new(String::new()),
+            to: RefCell::new(String::new()),
             label,
             selected: Cell::new(None),
-            ids: graph.nodes.iter().map(|node| node.id.clone()).collect(),
+            nodes,
             error: RefCell::new(None),
         }
     }
 
     fn select(&self, index: usize, edge: &diagrams::Edge, window: &mut Window, cx: &mut App) {
         self.selected.set(Some(index));
-        for (state, id) in [(&self.from, &edge.from), (&self.to, &edge.to)] {
-            let position = self.ids.iter().position(|node| node == id);
-            state.update(cx, |state, cx| {
-                state.set_selected_index(
-                    position.map(|index| IndexPath::default().row(index)),
-                    window,
-                    cx,
-                )
-            });
-        }
+        *self.from.borrow_mut() = edge.from.clone();
+        *self.to.borrow_mut() = edge.to.clone();
         self.label.update(cx, |input, cx| {
             input.set_value(edge.label.as_str(), window, cx)
         });
@@ -277,25 +259,21 @@ impl Connections {
                 return graph
                     .disconnect(&source, self.selected.get().ok_or("Select a connection.")?);
             }
-            let selected = |selector: &NodeSelect| {
-                selector
-                    .read(cx)
-                    .selected_index(cx)
-                    .and_then(|index| self.ids.get(index.row))
-                    .map(String::as_str)
-            };
-            let from = selected(&self.from).ok_or("Select two existing nodes.")?;
-            let to = selected(&self.to).ok_or("Select two existing nodes.")?;
+            let from = self.from.borrow();
+            let to = self.to.borrow();
+            if from.is_empty() || to.is_empty() {
+                return Err("Select two existing nodes.");
+            }
             if operation == Operation::Reconnect {
                 graph.reconnect(
                     &source,
                     self.selected.get().ok_or("Select a connection.")?,
-                    from,
-                    to,
+                    &from,
+                    &to,
                     Some(self.label.read(cx).value().trim()),
                 )
             } else {
-                graph.connect(&source, from, to, self.label.read(cx).value().trim())
+                graph.connect(&source, &from, &to, self.label.read(cx).value().trim())
             }
         })();
         match result {
@@ -324,7 +302,7 @@ pub(super) fn connections(target: Target, window: &mut Window, cx: &mut App) {
     };
     let choice = Rc::new(Connections::new(source, &graph, window, cx));
     let target = Rc::new(target);
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let mut edges = div()
             .id("mermaid-connections")
             .v_flex()
@@ -365,26 +343,48 @@ pub(super) fn connections(target: Target, window: &mut Window, cx: &mut App) {
                     .on_click(move |_, window, cx| choice.edit(operation, window, cx)),
             );
         }
+        let mut selectors = div().h_flex().gap_2();
+        for (id, label, from) in [
+            ("connection-from", "From", true),
+            ("connection-to", "To", false),
+        ] {
+            let connection = choice.clone();
+            let selected = if from {
+                choice.from.borrow()
+            } else {
+                choice.to.borrow()
+            }
+            .clone();
+            let picker = floating::searchable(
+                floating::Picker {
+                    id,
+                    selected,
+                    disabled: false,
+                    anchor: Anchor::TopLeft,
+                    label: tr(cx, label),
+                    search: tr(cx, "Filter"),
+                    new_item_label: None,
+                    items: choice.nodes.clone(),
+                },
+                window,
+                cx,
+                move |value, _, _| {
+                    let selected = if from {
+                        &connection.from
+                    } else {
+                        &connection.to
+                    };
+                    *selected.borrow_mut() = value;
+                },
+            );
+            selectors = selectors.child(div().flex_1().min_w_0().child(picker));
+        }
         let mut content = div()
             .v_flex()
             .gap_2()
             .child(Label::new(tr(cx, "Existing Connections")))
             .child(edges)
-            .child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Select::new(&choice.from).placeholder(tr(cx, "From"))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Select::new(&choice.to).placeholder(tr(cx, "To"))),
-                    ),
-            )
+            .child(selectors)
             .child(Input::new(&choice.label))
             .child(controls);
         if let Some(error) = choice.error.borrow().as_ref() {

@@ -2,7 +2,7 @@ use super::*;
 use calmmd_core::core::paths::basename;
 use gpui_kit::{
     assets::IconName,
-    component::{Icon, Sizable, TitleBar},
+    component::{Sizable, TitleBar},
 };
 
 pub(super) fn window_options() -> WindowOptions {
@@ -38,9 +38,9 @@ pub(super) fn render(view: &AppView, window: &Window, cx: &mut Context<AppView>)
         (Some(title), Some(workspace)) => format!("{title} · {workspace}"),
         (Some(title), None) => title,
         (None, Some(workspace)) => workspace,
-        (None, None) => tr(cx, "Search").to_owned(),
+        (None, None) => tr(cx, "Open Tabs").to_owned(),
     };
-    let quick_action = "Search";
+    let tab_state = view.state.clone();
     let sidebar_label = tr(
         cx,
         if view.sidebar_open {
@@ -81,26 +81,37 @@ pub(super) fn render(view: &AppView, window: &Window, cx: &mut Context<AppView>)
         )
     });
 
-    let quick = Button::new("titlebar-quick-open")
-        .ghost()
+    let search = search_toggle_button(
+        Button::new("titlebar-search-button")
+            .icon(IconName::Search)
+            .small(),
+        view.search_bar.read(cx).is_visible(cx),
+        cx,
+    )
+    .tooltip(tr(cx, "Search"))
+    .accessibility_label(tr(cx, "Search"))
+    .on_click({
+        let bar = view.search_bar.clone();
+        move |_, window, cx| bar.update(cx, |bar, cx| bar.toggle(None, window, cx))
+    });
+    let tabs = Button::new("titlebar-open-tabs")
+        .custom(ButtonCustomVariant::new(cx))
         .small()
         .compact()
         .w_full()
         .min_w(px(0.))
-        .bg(background)
-        .border_1()
-        .border_color(border)
-        .accessibility_label(tr(cx, quick_action))
-        .tooltip(tr(cx, quick_action))
+        .pl_8()
+        .tooltip(tr(cx, "Open Tabs"))
+        .accessibility_label(tr(cx, "Open Tabs"))
         .child(
             div()
                 .h_flex()
-                .w_full()
+                .group_hover("titlebar-document", move |style| {
+                    style.text_color(on_accent(accent))
+                })
                 .min_w(px(0.))
-                .gap_2()
-                .justify_center()
                 .items_center()
-                .child(Icon::new(IconName::Search).size(px(15.)).flex_shrink_0())
+                .gap_2()
                 .child(
                     div()
                         .min_w(px(0.))
@@ -113,10 +124,46 @@ pub(super) fn render(view: &AppView, window: &Window, cx: &mut Context<AppView>)
                     row.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(accent))
                 }),
         )
-        .on_click({
-            let bar = view.search_bar.clone();
-            move |_, window, cx| bar.update(cx, |bar, cx| bar.open(None, window, cx))
-        });
+        .floating_dropdown(move |mut menu, _, cx| {
+            let state = tab_state.read(cx);
+            let active = state.active_tab_key();
+            if state.tabs().is_empty() {
+                return menu.label(tr(cx, "No open tabs"));
+            }
+            for key in state.tabs() {
+                menu = menu.menu_with_check(
+                    state.tab_label(key),
+                    active.as_ref() == Some(key),
+                    files::select_tab(key.clone()),
+                );
+            }
+            menu
+        })
+        .match_trigger_width();
+    let quick = div()
+        .id("titlebar-document-group")
+        .group("titlebar-document")
+        .relative()
+        .w_full()
+        .min_w_0()
+        .rounded_md()
+        .bg(background)
+        .hover(move |style| style.bg(accent))
+        .border_1()
+        .border_color(border)
+        .child(tabs)
+        .child(
+            div()
+                .id("titlebar-search-hitbox")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(1.))
+                .occlude()
+                .h_flex()
+                .items_center()
+                .child(search),
+        );
 
     let right = div()
         .id("titlebar-right")
@@ -133,7 +180,7 @@ pub(super) fn render(view: &AppView, window: &Window, cx: &mut Context<AppView>)
                 .accessibility_label(tr(cx, "Command Palette"))
                 .ghost()
                 .compact()
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(CommandPalette), cx)),
+                .on_click(|_, window, cx| parity::open_command_palette(true, window, cx)),
         )
         .when(!read_only && can_fit_modes(window), |right| {
             right.child(
@@ -145,16 +192,30 @@ pub(super) fn render(view: &AppView, window: &Window, cx: &mut Context<AppView>)
             )
         });
     #[cfg(feature = "research-agent")]
-    let right = right.child(
-        Button::new("titlebar-research")
-            .icon(IconName::MessageSquarePlus)
-            .tooltip(tr(cx, "Research"))
-            .accessibility_label(tr(cx, "Research"))
-            .toggled(view.research_open)
-            .ghost()
-            .compact()
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleResearch), cx)),
-    );
+    let right = right
+        .when(!read_only && can_fit_modes(window), |row| {
+            row.child(div().w(px(1.)).h_5().bg(border))
+        })
+        .child(
+            Button::new("titlebar-research")
+                .icon(IconName::MessageSquarePlus)
+                .tooltip(tr(cx, "Research"))
+                .accessibility_label(tr(cx, "Research"))
+                .toggled(view.research_open)
+                .ghost()
+                .compact()
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleResearch), cx)),
+        )
+        .child(
+            Button::new("titlebar-research-history")
+                .icon(tabler!("layout-sidebar-right"))
+                .tooltip(tr(cx, "Chat history"))
+                .accessibility_label(tr(cx, "Chat history"))
+                .toggled(view.research_history_open)
+                .ghost()
+                .compact()
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleResearchHistory), cx)),
+        );
 
     TitleBar::new()
         .bg(background)

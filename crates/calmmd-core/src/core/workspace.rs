@@ -1017,39 +1017,8 @@ fn outline(text: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::history::{HistoryStore, HISTORY_KEEP_UNNAMED};
-    use std::sync::Mutex as StdMutex;
-
-    #[derive(Clone, Default)]
-    struct MemoryStore {
-        values: Arc<StdMutex<HashMap<String, String>>>,
-    }
-
-    impl HistoryStore for MemoryStore {
-        fn get(&self, key: &str) -> Result<Option<String>, String> {
-            Ok(self.values.lock().unwrap().get(key).cloned())
-        }
-        fn set(&self, key: &str, value: &str) -> Result<(), String> {
-            self.values.lock().unwrap().insert(key.to_owned(), value.to_owned());
-            Ok(())
-        }
-        fn delete(&self, key: &str) -> Result<(), String> {
-            self.values.lock().unwrap().remove(key);
-            Ok(())
-        }
-        fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
-            let mut keys: Vec<String> = self
-                .values
-                .lock()
-                .unwrap()
-                .keys()
-                .filter(|key| key.starts_with(prefix))
-                .cloned()
-                .collect();
-            keys.sort();
-            Ok(keys)
-        }
-    }
+    use crate::core::history::HISTORY_KEEP_UNNAMED;
+    use crate::core::testkit::MemoryStore;
 
     fn store() -> Arc<WorkspaceStore<MemoryStore>> {
         WorkspaceStore::with_history(History::with_store(MemoryStore::default()))

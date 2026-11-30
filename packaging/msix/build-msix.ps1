@@ -8,11 +8,11 @@
 # (see packaging/README.md).
 param(
   [Parameter(Mandatory = $true)][string]$Version,
-  [string]$Out = "src-tauri/target/release/bundle/msix"
+  [string]$Out = "dist/msix"
 )
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
-$exe = Join-Path $root 'src-tauri\target\release\calmmd.exe'
+$exe = Join-Path $root 'target\release\calmmd-gpui.exe'
 if (-not (Test-Path $exe)) { throw "Build the app first (npm run app:build): $exe is missing." }
 
 $makeappx = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter makeappx.exe -ErrorAction SilentlyContinue |
@@ -22,7 +22,7 @@ if (-not $makeappx) { throw 'makeappx.exe not found. Install the Windows SDK (wi
 $stage = Join-Path $env:TEMP ("calmmd-msix-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path (Join-Path $stage 'Assets') -Force | Out-Null
 Copy-Item $exe $stage
-$icons = Join-Path $root 'src-tauri\icons'
+$icons = Join-Path $root 'packaging\msixssets'
 Copy-Item (Join-Path $icons 'StoreLogo.png') (Join-Path $stage 'Assets')
 Copy-Item (Join-Path $icons 'Square150x150Logo.png') (Join-Path $stage 'Assets')
 Copy-Item (Join-Path $icons 'Square44x44Logo.png') (Join-Path $stage 'Assets')

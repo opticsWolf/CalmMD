@@ -139,8 +139,8 @@ tables, code, math, Mermaid diagrams, and nested folders for trying bookmarks an
 
 PDFs are laid out by the local [Takumi](https://takumi.kane.tw) engine: native Rust in the desktop
 app and a local WASM build in the browser demo. No browser print process, TeX installation or network
-service is needed. The older [Paged.js](https://pagedjs.org)/Chromium path remains available only in
-the legacy Tauri comparison build. Put
+service is needed. The older [Paged.js](https://pagedjs.org)/Chromium path remains available in the
+browser build only. Put
 `---pagebreak---` on its own line for a manual page break. See [`docs/samples`](docs/samples) for
 example output.
 

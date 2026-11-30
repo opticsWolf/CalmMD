@@ -9,7 +9,6 @@ import { editorMenuItems, spellingItems, wordAt } from './app/editorMenu';
 import { recheckSpelling, spelling } from './editor/spelling';
 import { createExplorer } from './app/explorer';
 import { createMcpBridge } from './app/mcpBridge';
-import type { McpConnectionInfo } from './mcp/types';
 import type { WorkspaceEvent, WorkspaceSnapshot } from './workspace/types';
 import type { SpellDictionary } from './core/spellDictionaries';
 import { openLink } from './app/links';
@@ -98,7 +97,6 @@ export default function App(props: { platform: Platform }) {
   const { settings, update, load: loadSettings, flush: flushSettings } = createSettings(platform);
   const [message, setMessage] = createSignal<{ text: string; action?: { label: string; run: () => void } } | null>(null);
   const [stats, setStats] = createSignal<TextStats>(EMPTY_STATS);
-  const [mcpInfo, setMcpInfo] = createSignal<McpConnectionInfo | null>(null);
   const [selection, setSelection] = createSignal<TextStats | null>(null);
   const { confirm, prompt, ConfirmDialog } = createConfirm();
 
@@ -885,40 +883,6 @@ export default function App(props: { platform: Platform }) {
     { id: 'export.docx', title: 'Export as Word (Pandoc)…', category: 'File', when: pandoc, run: () => exporter.exportPandoc('docx') },
     { id: 'export.odt', title: 'Export as OpenDocument (Pandoc)…', category: 'File', when: pandoc, run: () => exporter.exportPandoc('odt') },
     { id: 'export.epub', title: 'Export as EPUB (Pandoc)…', category: 'File', when: pandoc, run: () => exporter.exportPandoc('epub') },
-    {
-      id: 'mcp.start',
-      title: 'Start MCP Server',
-      category: 'MCP',
-      when: () => platform.kind === 'tauri',
-      run: async () => {
-        const s = await platform.mcpStart();
-        setMcpInfo(s);
-        if (!s.url) return notify('Could not start the MCP server');
-        await platform.writeClipboard(`${s.url} · token: ${s.token ?? ''}`).catch(() => undefined);
-        notify(`MCP server: ${s.url} (connection copied)`);
-      },
-    },
-    {
-      id: 'mcp.stop',
-      title: 'Stop MCP Server',
-      category: 'MCP',
-      when: () => platform.kind === 'tauri',
-      run: async () => {
-        setMcpInfo(await platform.mcpStop());
-        notify('MCP server stopped');
-      },
-    },
-    {
-      id: 'mcp.autostart',
-      title: settings.mcpAutostart ? 'MCP Server: Don’t Auto-start' : 'MCP Server: Auto-start',
-      category: 'MCP',
-      when: () => platform.kind === 'tauri',
-      run: () => {
-        const on = !settings.mcpAutostart;
-        update({ mcpAutostart: on });
-        notify(on ? 'CalmMD will start the MCP server on launch' : 'MCP server won’t auto-start');
-      },
-    },
     { id: 'theme.openFolder', title: 'Open Themes Folder…', category: 'Appearance', run: openThemesFolder },
     { id: 'theme.reload', title: 'Reload Themes', category: 'Appearance', run: () => reloadThemes().then(() => notify('Themes reloaded')) },
   ]);
@@ -1185,19 +1149,6 @@ export default function App(props: { platform: Platform }) {
       notify(`CalmMD ${release.version} is out`, { label: 'What’s New', run: () => void platform.openExternal(release.url) }, true);
     } else if (manual) notify(`You have the latest version (${__APP_VERSION__})`);
   }
-  async function askAboutUpdates() {
-    if (settings.updateCheck !== 'ask') return;
-    const c = await confirm({
-      title: 'Hear about new versions?',
-      message:
-        'CalmMD can check GitHub about once a day and show a short note when a new version is out. Nothing about you or your files is sent. You can change this any time in the Help menu.',
-      primary: 'Yes, Tell Me',
-      secondary: 'No Thanks',
-    });
-    if (c === 'cancel') return; // asked again next launch
-    update({ updateCheck: c === 'primary' ? 'on' : 'off' });
-  }
-
   // ---------- Share bundles ----------
   const dataUrlBytes = (url: string) => {
     const b64 = url.slice(url.indexOf(',') + 1);
@@ -1890,24 +1841,6 @@ export default function App(props: { platform: Platform }) {
 
   onMount(async () => {
     const upgraded = await loadSettings().catch(() => false);
-    if (platform.kind === 'tauri') {
-      const current = await platform.mcpStatus().catch(() => null);
-      setMcpInfo(current);
-      if (settings.mcpAutostart && !current?.enabled) {
-        const started = await platform.mcpStart().catch(() => null);
-        if (started?.url) {
-          setMcpInfo(started);
-          await platform.writeClipboard(`${started.url} · token: ${started.token ?? ''}`).catch(() => undefined);
-          notify(`MCP server: ${started.url} (connection copied)`);
-        }
-      } else if (current?.enabled) {
-        // `--mcp` starts the server before the webview mounts. Make its one-time token available.
-        await platform
-          .writeClipboard(`${current.url} · token: ${current.token ?? ''}`)
-          .catch(() => undefined);
-      }
-    }
-
     view = new EditorView({ parent: host, state: EditorState.create({ doc: '', extensions: [extensions, spellCompartment.of(spellFor())] }) });
     docs.attachView(view);
     preview = createPreview({
@@ -2060,11 +1993,6 @@ export default function App(props: { platform: Platform }) {
     }
     sessionReady = true;
     saveSession(); // persist right away, so a crash before the first change still keeps it
-    // New-version notices (desktop, first window): the one-time question, then a check about once a day.
-    if (platform.kind === 'tauri' && isMain) {
-      setTimeout(() => void askAboutUpdates().then(() => checkForUpdates()), 4000);
-      setInterval(() => void checkForUpdates(), 6 * 60 * 60 * 1000);
-    }
     if (showsPreview(mode())) preview.renderNow();
     if (showsEditor(mode())) view.focus();
     // Browser demo mode (README screenshots): ?palette=<query> opens the palette.
@@ -2324,9 +2252,6 @@ export default function App(props: { platform: Platform }) {
         }
         trailing={
           <>
-            <Show when={mcpInfo()?.enabled}>
-              <span class="mcp-indicator" title={mcpInfo()?.url ?? ''}>MCP</span>
-            </Show>
             <span class="zoom-control" role="group" aria-label="Zoom">
               <button class="icon-btn" title={`Zoom out  ${hint('view.zoomOut') ?? ''}`} aria-label="Zoom out" onClick={() => registry.run('view.zoomOut')}>
                 −

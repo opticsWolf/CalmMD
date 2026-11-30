@@ -70,7 +70,15 @@ calmmd_library_write to replace text with that expected revision. Writes use com
 re-read and reconcile after a conflict. Use calmmd_library_create to create a database note. \
 Read-only resources include calmmd://library and calmmd://library/note/{noteId}. Existing \
 resources are calmmd://status, calmmd://windows, calmmd://document/{path} and \
-calmmd://folder/{path}; resources cannot edit, and there is no folder-trash tool.";
+calmmd://folder/{path}; resources cannot edit, and there is no folder-trash tool.
+
+Graph: the library database also answers OKFGraph's own okf_* tools. Use okf_search to find \
+concepts by meaning (it returns concept ids), okf_read for a concept's body, chunks or context, and \
+okf_traverse for the links around one. Prefer calmmd_search for literal text in the open folder and \
+calmmd_library_* for notes addressed by path. okf_ingest, okf_update, okf_supersede and okf_delete \
+change the database, need explicit user agreement, and okf_delete only soft-deletes into .okf-trash. \
+These tools return OKFGraph's {ok, op, data, warnings, error} envelope: check ok before reading data. \
+Paths they take (md_path, pdf_path, output_dir) must stay inside the open folder.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PathArgs {
@@ -291,6 +299,164 @@ pub struct LibraryWriteArgs {
     pub markdown: String,
 }
 
+/// The OKFGraph operations the `okf_*` tools expose, in the order the tools are
+/// declared. Kept as data so a test can assert every name is still in
+/// `okfgraph::ops::OP_NAMES` after an OKFGraph upgrade.
+#[allow(dead_code)] // read by the op guard test
+const GRAPH_OPS: &[&str] = &[
+    "search",
+    "read",
+    "traverse",
+    "ingest",
+    "export_bundle",
+    "export_concept",
+    "list_images",
+    "get_image",
+    "update",
+    "supersede",
+    "delete",
+];
+
+/// OKFGraph's own argument shapes, reproduced field for field so the `okf_*`
+/// tools accept exactly what the standalone OKFGraph server accepts. Field
+/// names stay snake_case: they are the documented op parameters.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GraphSearchArgs {
+    /// What to look for.
+    pub query: String,
+    /// Search lane: concepts, chunks or images.
+    pub target: Option<String>,
+    pub limit: Option<i64>,
+    pub concept_type: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub parent_id: Option<String>,
+    pub include_chunks: Option<bool>,
+    pub max_chunks_per_doc: Option<i64>,
+    pub expand: Option<bool>,
+    pub context_hops: Option<i64>,
+    pub hub_rerank: Option<bool>,
+    pub hub_weight: Option<f64>,
+    pub rank: Option<String>,
+    /// Metadata filter, passed through as the op's `where` parameter.
+    #[serde(rename = "where")]
+    pub where_: Option<serde_json::Map<String, Value>>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub exclude_tags: Option<Vec<String>>,
+    pub link_kinds: Option<Vec<String>>,
+    pub near_id: Option<String>,
+    pub hops: Option<i64>,
+    pub offset: Option<i64>,
+    pub recency: Option<f64>,
+    pub recency_weight: Option<f64>,
+    pub efs: Option<i64>,
+    pub dedupe: Option<bool>,
+    pub rerank: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GraphReadArgs {
+    /// Concept id from okf_search.
+    pub concept_id: String,
+    /// Part to read: body, chunks, document or context.
+    pub include: Option<String>,
+    pub max_tokens: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GraphTraverseArgs {
+    pub start_id: Option<String>,
+    pub relationship: Option<String>,
+    pub direction: Option<String>,
+    pub depth: Option<i64>,
+    pub node_type: Option<String>,
+    pub target: Option<String>,
+    pub max_path_length: Option<i64>,
+    pub link_kinds: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GraphIngestArgs {
+    /// text, markdown, pdf or office.
+    pub kind: String,
+    /// Markdown file to ingest; resolved inside the open folder.
+    pub md_path: Option<String>,
+    /// PDF or Office file to ingest; resolved inside the open folder.
+    pub pdf_path: Option<String>,
+    /// A thought to store instead of a file.
+    pub thoughts: Option<String>,
+    pub topic: Option<String>,
+    pub concept_id: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub mode: Option<String>,
+    pub routing_mode: Option<String>,
+    pub extract_images: Option<bool>,
+    /// Concept type; sent as the op's `type` parameter.
+    #[serde(rename = "type")]
+    pub concept_type: Option<String>,
+    pub extra: Option<serde_json::Map<String, Value>>,
+    pub materialize: Option<bool>,
+    pub related: Option<Vec<String>>,
+    pub folder: Option<String>,
+    #[serde(flatten)]
+    pub target: TargetArgs,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GraphExportBundleArgs {
+    /// Bundle directory to write; resolved inside the open folder.
+    pub output_dir: String,
+    pub directory_id: Option<String>,
+    pub concept_type: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub flavor: Option<String>,
+    #[serde(flatten)]
+    pub target: TargetArgs,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GraphExportConceptArgs {
+    pub concept_id: String,
+    /// Bundle directory to write; resolved inside the open folder.
+    pub output_dir: String,
+    pub flavor: Option<String>,
+    #[serde(flatten)]
+    pub target: TargetArgs,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GraphConceptIdArgs {
+    pub concept_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GraphAssetArgs {
+    pub asset_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GraphUpdateArgs {
+    pub concept_id: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// Concept type; sent as the op's `type` parameter.
+    #[serde(rename = "type")]
+    pub concept_type: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub add_tags: Option<Vec<String>>,
+    pub remove_tags: Option<Vec<String>>,
+    pub extra: Option<serde_json::Map<String, Value>>,
+    pub relations: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GraphSupersedeArgs {
+    pub old_id: String,
+    pub new_id: String,
+}
+
 #[derive(Clone)]
 pub struct CalmMdTools {
     bridge: Arc<McpBridge>,
@@ -316,6 +482,13 @@ impl CalmMdTools {
     /// Resolves a tool target to the window that owns the Rust workspace.
     fn window(&self, target: &TargetArgs) -> Result<String, String> {
         Ok(WorkspaceRegistry::window_label(self.bridge.window_for(target)?.as_deref()))
+    }
+
+    /// Resolves a graph op's filesystem argument inside the routed window's
+    /// folder, so `okf_*` cannot reach a path CalmMD's own tools reject.
+    fn sandbox(&self, target: &TargetArgs, path: &str) -> Result<String, String> {
+        let window = self.window(target)?;
+        self.workspace.resolve(&window, path)
     }
 }
 
@@ -377,6 +550,32 @@ fn target_from_query(query: &HashMap<String, String>) -> TargetArgs {
 
 fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+/// Serialises a graph argument struct into an op params map.
+///
+/// `None` fields are dropped rather than sent as JSON null: OKFGraph's op
+/// handlers test for key presence, and its own server omits absent options.
+/// The routing fields CalmMD adds on top of OKFGraph's schema are removed too.
+fn graph_params<T: Serialize>(value: &T) -> serde_json::Map<String, Value> {
+    let mut params = serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    params.retain(|_, value| !value.is_null());
+    params.remove("windowLabel");
+    params.remove("spaceId");
+    params
+}
+
+/// Returns an OKFGraph envelope unchanged. It is already `{ok, op, data,
+/// warnings, error}` in OKFGraph's field order; re-serialising a `Value` would
+/// reorder the keys and make the results differ from the standalone server.
+fn graph_reply(result: Result<String, String>) -> Result<CallToolResult, McpError> {
+    match result {
+        Ok(envelope) => Ok(CallToolResult::success(vec![ContentBlock::text(envelope)])),
+        Err(message) => fail(message),
+    }
 }
 
 #[tool_router]
@@ -703,6 +902,227 @@ impl CalmMdTools {
             Err(e) => fail(e),
         }
     }
+    // ---------- OKFGraph graph tools ----------
+    //
+    // These call one OKFGraph operation through the app's single library handle,
+    // so results match the standalone OKFGraph server while writes serialise
+    // with CalmMD's own library traffic instead of racing it.
+
+    #[tool(
+        description = "Search the CalmMD library graph — concepts, chunks, or images. Start here for questions over stored knowledge.",
+        annotations(
+            title = "read-only",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn okf_search(
+        &self,
+        Parameters(args): Parameters<GraphSearchArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        graph_reply(self.library.op("search", graph_params(&args)))
+    }
+
+    #[tool(
+        description = "Read a known concept from the CalmMD library: body, chunks, document, or context. Search first to find ids.",
+        annotations(
+            title = "read-only",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn okf_read(
+        &self,
+        Parameters(args): Parameters<GraphReadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        graph_reply(self.library.op("read", graph_params(&args)))
+    }
+
+    #[tool(
+        description = "Traverse library relationships from a concept or directory, or find a shortest path.",
+        annotations(
+            title = "read-only",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn okf_traverse(
+        &self,
+        Parameters(args): Parameters<GraphTraverseArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        graph_reply(self.library.op("traverse", graph_params(&args)))
+    }
+
+    #[tool(
+        description = "Add content to the CalmMD library: a Markdown/PDF/Office file inside the open folder, or a thought. Returns the new concept id(s).",
+        annotations(
+            title = "ingest",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn okf_ingest(
+        &self,
+        Parameters(args): Parameters<GraphIngestArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut params = graph_params(&args);
+        let result = (|| -> Result<String, String> {
+            for key in ["md_path", "pdf_path"] {
+                let declared = params.get(key).and_then(Value::as_str).map(str::to_owned);
+                if let Some(path) = declared {
+                    params.insert(
+                        key.to_owned(),
+                        Value::String(self.sandbox(&args.target, &path)?),
+                    );
+                }
+            }
+            self.library.op("ingest", params)
+        })();
+        graph_reply(result)
+    }
+
+    #[tool(
+        description = "Export library concepts to an OKF bundle directory inside the open folder. Filter with directory_id, concept_type or tags.",
+        annotations(
+            title = "export",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn okf_export_bundle(
+        &self,
+        Parameters(args): Parameters<GraphExportBundleArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut params = graph_params(&args);
+        let result = self
+            .sandbox(&args.target, &args.output_dir)
+            .and_then(|out| {
+                params.insert("output_dir".to_owned(), Value::String(out));
+                self.library.op("export_bundle", params)
+            });
+        graph_reply(result)
+    }
+
+    #[tool(
+        description = "Export one library concept to <output_dir>/<concept_id>.md inside the open folder.",
+        annotations(
+            title = "export",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn okf_export_concept(
+        &self,
+        Parameters(args): Parameters<GraphExportConceptArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut params = graph_params(&args);
+        let result = self
+            .sandbox(&args.target, &args.output_dir)
+            .and_then(|out| {
+                params.insert("output_dir".to_owned(), Value::String(out));
+                self.library.op("export_concept", params)
+            });
+        graph_reply(result)
+    }
+
+    #[tool(
+        description = "List image assets attached to a library concept (metadata, no bytes).",
+        annotations(
+            title = "read-only",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn okf_list_images(
+        &self,
+        Parameters(args): Parameters<GraphConceptIdArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        graph_reply(self.library.op("list_images", graph_params(&args)))
+    }
+
+    #[tool(
+        description = "Fetch one image asset from the CalmMD library: metadata plus base64-encoded data.",
+        annotations(
+            title = "read-only",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn okf_get_image(
+        &self,
+        Parameters(args): Parameters<GraphAssetArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        graph_reply(self.library.op("get_image", graph_params(&args)))
+    }
+
+    #[tool(
+        description = "Edit a library concept's frontmatter (never its body) by rewriting its bundle file, then re-importing it.",
+        annotations(
+            title = "write",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn okf_update(
+        &self,
+        Parameters(args): Parameters<GraphUpdateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        graph_reply(self.library.op("update", graph_params(&args)))
+    }
+
+    #[tool(
+        description = "Record in the CalmMD library that new_id supersedes old_id (typed link plus a superseded tag on both files).",
+        annotations(
+            title = "write",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn okf_supersede(
+        &self,
+        Parameters(args): Parameters<GraphSupersedeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        graph_reply(self.library.op("supersede", graph_params(&args)))
+    }
+
+    #[tool(
+        description = "Soft-delete a library concept: its bundle file moves to .okf-trash and it is recoverable for 24h. Requires explicit user agreement.",
+        annotations(
+            title = "delete",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn okf_delete(
+        &self,
+        Parameters(args): Parameters<GraphConceptIdArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut params = graph_params(&args);
+        params.insert("remove_file".to_owned(), Value::Bool(true));
+        graph_reply(self.library.op("delete", params))
+    }
 }
 
 #[prompt_router]
@@ -939,6 +1359,147 @@ mod tests {
     use super::*;
 
     #[test]
+    fn graph_params_drop_absent_options_and_routing() {
+        let args = GraphExportBundleArgs {
+            output_dir: "out".into(),
+            directory_id: None,
+            concept_type: None,
+            tags: Some(vec!["a".into()]),
+            flavor: None,
+            target: TargetArgs {
+                window_label: Some("main".into()),
+                space_id: None,
+            },
+        };
+        let params = graph_params(&args);
+        assert_eq!(
+            params.get("output_dir").and_then(Value::as_str),
+            Some("out")
+        );
+        assert!(params.contains_key("tags"));
+        assert!(!params.contains_key("flavor"));
+        assert!(!params.contains_key("directory_id"));
+        assert!(!params.contains_key("windowLabel"));
+        assert!(!params.contains_key("spaceId"));
+    }
+
+    #[test]
+    fn graph_params_rename_type_and_where() {
+        let search = graph_params(&GraphSearchArgs {
+            query: "q".into(),
+            target: None,
+            limit: None,
+            concept_type: None,
+            tags: None,
+            parent_id: None,
+            include_chunks: None,
+            max_chunks_per_doc: None,
+            expand: None,
+            context_hops: None,
+            hub_rerank: None,
+            hub_weight: None,
+            rank: None,
+            where_: Some(
+                serde_json::json!({ "status": "active" })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+            since: None,
+            until: None,
+            exclude_tags: None,
+            link_kinds: None,
+            near_id: None,
+            hops: None,
+            offset: None,
+            recency: None,
+            recency_weight: None,
+            efs: None,
+            dedupe: None,
+            rerank: None,
+        });
+        assert!(search.contains_key("where"));
+        assert!(!search.contains_key("where_"));
+
+        let mut update = graph_params(&GraphConceptIdArgs {
+            concept_id: "c1".into(),
+        });
+        update.insert("remove_file".into(), Value::Bool(true));
+        assert_eq!(update.get("remove_file"), Some(&Value::Bool(true)));
+    }
+
+    /// The `okf_*` tools are a wire contract with OKFGraph's op vocabulary; an
+    /// OKFGraph upgrade that renames an op must fail here, not at call time.
+    #[cfg(feature = "okfgraph-library")]
+    #[test]
+    fn graph_ops_exist_in_okfgraph() {
+        for op in GRAPH_OPS {
+            assert!(
+                okfgraph::ops::OP_NAMES.contains(op),
+                "okfgraph no longer has an op named {op}"
+            );
+        }
+        assert_eq!(GRAPH_OPS.len(), 11);
+    }
+
+    #[test]
+    fn graph_tools_are_not_prompts() {
+        for op in GRAPH_OPS {
+            let name = format!("okf_{op}");
+            assert!(
+                !INSTRUCTIONS.contains(&format!("prompts/get {name}")),
+                "{name} is a tool"
+            );
+        }
+    }
+
+    #[test]
+    fn every_tool_is_registered_with_its_schema() {
+        let app = crate::app::AppContext::headless(
+            std::env::temp_dir().join(format!("calmmd-mcp-tools-{}", std::process::id())),
+        );
+        let workspace = WorkspaceRegistry::new(app.clone());
+        let tools = CalmMdTools::new(McpBridge::new(app), workspace, LibraryProvider::default());
+        let router = &tools.tool_router;
+
+        for op in GRAPH_OPS {
+            let name = format!("okf_{op}");
+            assert!(router.has_route(&name), "{name} is not registered");
+        }
+        for name in [
+            "calmmd_status",
+            "calmmd_read_document",
+            "calmmd_write_document",
+            "calmmd_library_list",
+            "calmmd_export_html",
+        ] {
+            assert!(router.has_route(name), "{name} is not registered");
+        }
+        assert_eq!(router.list_all().len(), 33);
+
+        // Graph tools keep OKFGraph's parameter names, plus CalmMD's routing
+        // fields where the op takes a path.
+        let ingest = router
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "okf_ingest")
+            .unwrap();
+        let properties = &ingest.input_schema["properties"];
+        assert!(properties.get("md_path").is_some());
+        assert!(properties.get("pdf_path").is_some());
+        assert!(properties.get("windowLabel").is_some());
+        assert!(ingest.input_schema["required"].to_string().contains("kind"));
+
+        let search = router
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "okf_search")
+            .unwrap();
+        assert!(search.input_schema["properties"].get("where").is_some());
+    }
+
+
+    #[test]
     fn instructions_carry_the_agent_rules() {
         for needle in [
             "calmmd_read_document",
@@ -948,10 +1509,14 @@ mod tests {
             "conflict",
             "calmmd_export_pdf",
             "calmmd://folder/{path}",
+            "okf_search",
+            "okf_delete",
         ] {
             assert!(INSTRUCTIONS.contains(needle), "instructions should mention {needle}");
         }
         assert!(INSTRUCTIONS.len() > 1000);
+        // Paragraphs are separated by real newlines, not glued by an escaped one.
+        assert!(INSTRUCTIONS.contains("folder-trash tool.\n\nGraph:"));
     }
 
     #[test]

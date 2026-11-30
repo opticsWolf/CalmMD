@@ -2,7 +2,7 @@ use super::*;
 use calmmd_core::core::library::{Library, ModelFetchProgress, SourceStatus};
 use gpui_kit::{
     assets::IconName,
-    component::menu::{DropdownMenu, PopupMenuItem},
+    component::menu::PopupMenuItem,
 };
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
@@ -171,7 +171,7 @@ pub(super) fn selector(paths: Vec<PathBuf>, cx: &App) -> impl IntoElement {
                     )
                     .child(gpui_kit::component::Icon::new(IconName::ChevronDown).size(px(12.))),
             )
-            .dropdown_menu(move |menu, _, cx| {
+            .floating_dropdown(move |menu, _, cx| {
                 let mut menu = menu
                     .menu_with_icon(
                         tr(cx, "Open Database"),

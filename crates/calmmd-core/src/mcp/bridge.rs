@@ -1,11 +1,11 @@
 use crate::app::WindowInfo;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// Optional routing fields every tool accepts. Flattened into each tool's arguments.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TargetArgs {
     /// Window label to run the call in (default: main).
     #[serde(rename = "windowLabel")]

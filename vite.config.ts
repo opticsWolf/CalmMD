@@ -5,10 +5,16 @@ import type { Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
 import solid from 'vite-plugin-solid';
 
-function appCsp(): string {
-  const conf = JSON.parse(readFileSync(new URL('./src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
-  return conf.app.security.csp as string;
-}
+/**
+ * The Content-Security-Policy the packaged desktop shell applies. `npm run preview` serves the
+ * production bundle with it, so anything it would break shows up in a browser first.
+ */
+const APP_CSP =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; " +
+  "style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https: data: blob:; " +
+  "font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://api.github.com; " +
+  "media-src 'self' asset: http://asset.localhost https: blob:; " +
+  "frame-src https://www.youtube-nocookie.com https://player.vimeo.com asset: http://asset.localhost";
 
 /**
  * Dev-only: POST /__calmmd/save?name=x.html writes the body to $CALMMD_DEBUG_DIR. Used to capture
@@ -83,8 +89,8 @@ function excalidrawFonts(): Plugin {
   };
 }
 
-// Tauri expects a fixed dev port and leaves the terminal output alone.
-const host = process.env.TAURI_DEV_HOST;
+// `CALMMD_DEV_HOST` exposes the dev server on the LAN (and turns on HMR over that host).
+const host = process.env.CALMMD_DEV_HOST;
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string };
 
@@ -102,20 +108,18 @@ export default defineConfig({
     strictPort: true,
     host: host || false,
     hmr: host ? { protocol: 'ws', host, port: 1421 } : undefined,
-    watch: { ignored: ['**/src-tauri/**'] },
   },
-  // `npm run preview` serves the production build with the app's real CSP (read from tauri.conf.json),
-  // so anything the CSP would break shows up in a browser before it ships.
+  // Served with the app's real CSP, so a broken policy shows up before it ships.
   preview: {
     port: 4173,
     strictPort: true,
-    headers: { 'Content-Security-Policy': appCsp() },
+    headers: { 'Content-Security-Policy': APP_CSP },
   },
-  envPrefix: ['VITE_', 'TAURI_ENV_'],
+  envPrefix: ['VITE_'],
   build: {
-    // WebView2 (Chromium) on Windows, WKWebView on macOS 11+, WebKitGTK on Linux.
+    // Modern evergreen browsers; the web build is a development and demo surface.
     target: ['es2021', 'chrome105', 'safari15'],
-    sourcemap: !!process.env.TAURI_ENV_DEBUG,
+    sourcemap: !!process.env.CALMMD_SOURCEMAP,
     // Loaded from disk, not the network, so a large editor chunk is fine.
     chunkSizeWarningLimit: 1500,
   },

@@ -82,7 +82,7 @@ export interface ExportAssembleRequest {
 }
 
 export interface Platform {
-  readonly kind: 'tauri' | 'web' | 'memory';
+  readonly kind: 'web' | 'memory';
   readonly isMac: boolean;
   /** True where the app uses the OS menu bar (macOS desktop) instead of the in-window one. */
   readonly nativeMenu: boolean;

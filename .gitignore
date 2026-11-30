@@ -8,8 +8,6 @@ coverage/
 .vite/
 *.tsbuildinfo
 target/
-src-tauri/target/
-src-tauri/gen/
 
 # Logs and temp files
 *.log
@@ -43,3 +41,6 @@ CLAUDE.md
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# CodeRadar
+.coderadar/

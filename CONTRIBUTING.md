@@ -38,9 +38,9 @@ npm run test:rust    # cargo test
 npm run build
 ```
 
-The workspace requires Rust 1.95 or newer. `apps/calmmd-gpui` is the default desktop binary;
-`src-tauri` remains a one-release compatibility shell. Both share `crates/calmmd-core`; see section
-11 of `docs/RUST-CORE-PLAN.md` before changing the split.
+The workspace requires Rust 1.95 or newer. `apps/calmmd-gpui` is the desktop binary; the browser
+build in `src/` is the development and demo surface. Everything shared lives in `crates/calmmd-core`
+— see section 11 of `docs/RUST-CORE-PLAN.md` before changing that split.
 
 `cargo test -p calmmd-core renders_a_simple_pdf` runs the real Takumi PDF test. For a headless MCP
 run, start `cargo run -p calmmd-core --bin calmmd-mcp -- --root <folder>` and then run
@@ -55,8 +55,8 @@ MCP smoke on Windows, macOS and Linux.
   `src/app/appCommands.ts`; commands that need window-local state (exports, MCP server status) are
   registered from `src/App.tsx`. Then it's in the palette, can have a shortcut, and can be put in
   the toolbar or a context menu. Don't add buttons that bypass the registry.
-- The UI never calls Tauri directly. It goes through the `Platform` interface (`src/platform`), which also
-  has an in-memory implementation for the browser build and tests.
+- The web UI never touches the host directly. It goes through the `Platform` interface
+  (`src/platform`), which has an in-memory implementation for the browser build and tests.
 - Colours, fonts and spacing are CSS variables (`src/styles/tokens.css`). Don't hard-code colours.
 
 ## Style

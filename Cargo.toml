@@ -1,11 +1,13 @@
 [workspace]
-members = ["crates/calmmd-core", "src-tauri", "apps/calmmd-gpui"]
+members = ["crates/calmmd-core", "apps/calmmd-gpui"]
 default-members = ["apps/calmmd-gpui"]
 resolver = "2"
 
 # OKFGraph's Ladybug prebuilt archive uses the dynamic MSVC CRT. Keep
 # tokenizers' esaxx helper on that runtime to avoid an LNK2038 mismatch.
 [patch.crates-io]
+# ppt-rs enables ZIP defaults. Office packages use deflate; native zstd collides with Ladybug on Windows.
+zip = { path = "vendor/zip-0.6.6" }
 esaxx-rs = { path = "vendor/esaxx-rs" }
 # Expose the PDF viewport separately so the desktop shell can use its own toolbar.
 gpui-pdf = { path = "vendor/gpui-pdf" }

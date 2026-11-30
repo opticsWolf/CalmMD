@@ -1,5 +1,5 @@
 import { sha256Hex } from '../core/assets';
-import type { HistoryUsage, HistoryVersion } from '../history/types';
+import type { HistoryVersion } from '../history/types';
 import { isWithin, pathKey, rebase } from '../core/paths';
 import type { Platform } from '../platform/types';
 
@@ -163,18 +163,11 @@ export function createKvHistory(deps: { platform: Platform; now?: () => number }
   return { list, read, save, remove, rename, clearFile, clearAll, usage };
 }
 
-/** Desktop uses the Rust history service; browser/tests keep the equivalent KV implementation. */
+/**
+ * Version history for the browser shell. The desktop GPUI shell keeps its
+ * history in `calmmd-core`; this module is the equivalent KV implementation the
+ * web build and the tests run against.
+ */
 export function createHistory(deps: { platform: Platform; now?: () => number }) {
-  const { platform } = deps;
-  if (platform.kind !== 'tauri') return createKvHistory(deps);
-  return {
-    list: (path: string) => platform.historyList(path),
-    read: (path: string, id: string) => platform.historyRead(path, id),
-    save: (path: string, text: string, name?: string | null) => platform.historySave(path, text, name ?? null),
-    remove: (path: string, id: string) => platform.historyRemove(path, id),
-    rename: (from: string, to: string) => platform.historyRename(from, to),
-    clearFile: (path: string) => platform.historyClearFile(path),
-    clearAll: () => platform.historyClearAll(),
-    usage: (): Promise<HistoryUsage> => platform.historyUsage(),
-  };
+  return createKvHistory(deps);
 }

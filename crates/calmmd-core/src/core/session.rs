@@ -306,46 +306,8 @@ pub fn app_store(app: &AppContext) -> SessionStore<crate::core::history::AppHist
 
 #[cfg(test)]
 mod tests {
+    use crate::core::testkit::MemoryStore;
     use super::*;
-    use crate::core::history::HistoryStore;
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Mutex},
-    };
-
-    #[derive(Clone, Default)]
-    struct MemoryStore {
-        values: Arc<Mutex<HashMap<String, String>>>,
-    }
-
-    impl HistoryStore for MemoryStore {
-        fn get(&self, key: &str) -> Result<Option<String>, String> {
-            Ok(self.values.lock().unwrap().get(key).cloned())
-        }
-        fn set(&self, key: &str, value: &str) -> Result<(), String> {
-            self.values
-                .lock()
-                .unwrap()
-                .insert(key.to_owned(), value.to_owned());
-            Ok(())
-        }
-        fn delete(&self, key: &str) -> Result<(), String> {
-            self.values.lock().unwrap().remove(key);
-            Ok(())
-        }
-        fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
-            let mut keys: Vec<String> = self
-                .values
-                .lock()
-                .unwrap()
-                .keys()
-                .filter(|key| key.starts_with(prefix))
-                .cloned()
-                .collect();
-            keys.sort();
-            Ok(keys)
-        }
-    }
 
     #[test]
     fn parses_legacy_session_json_defensively() {

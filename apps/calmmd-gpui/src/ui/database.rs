@@ -636,6 +636,7 @@ impl DatabaseTree {
         } else {
             SourceStatus::LibraryOnly
         });
+        let middle = key.clone();
         let menu_key = key.clone();
         let bookmark_key = key.clone();
         let favorite = note.favorite;
@@ -648,11 +649,22 @@ impl DatabaseTree {
         .items_center()
         .pl(px(2. + depth as f32 * 14.))
         .w_full()
+        .pr_1()
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |view, _, _, cx| {
+                cx.stop_propagation();
+                view.selected_folder = None;
+                view.state
+                    .update(cx, |s, cx| s.open_in_new_tab(&middle, cx));
+                cx.notify();
+            }),
+        )
         .child(
             Button::new(SharedString::from(format!("{scope}:{key}")))
                 .custom(ButtonCustomVariant::new(cx))
                 .compact()
-                .w_full()
+                .flex_1()
                 .min_w(px(0.))
                 .tooltip(format!("{} · {}", note.virtual_path, tr(cx, status)))
                 .accessibility_label(name.clone())
@@ -702,7 +714,8 @@ impl DatabaseTree {
                 } else {
                     Theme::global(cx).muted_foreground
                 }))
-                .compact()
+                .small()
+                .flex_shrink_0()
                 .tooltip(mark)
                 .accessibility_label(mark)
                 .on_click(move |_, window, cx| {
@@ -712,7 +725,7 @@ impl DatabaseTree {
                     )
                 }),
         );
-        let row = row.context_menu(move |menu, _, cx| {
+        let row = row.context_menu(move |menu, window, cx| {
             let add = |menu, label, icon, op| menu_entry(menu, label, icon, &menu_key, op, cx);
             let menu = add(menu, "Open", IconName::FileText, Operation::Open);
             let mut menu = add(
@@ -753,13 +766,13 @@ impl DatabaseTree {
                 Operation::Bookmark,
             );
             let menu = add(menu, "Copy Path", IconName::Clipboard, Operation::CopyPath);
-            add(
+            let menu = add(
                 menu.separator(),
                 "Delete library note",
                 IconName::Trash,
                 Operation::Delete,
-            )
-            .scrollable(false)
+            );
+            files::export_submenu(menu.separator(), &menu_key, window, cx).scrollable(false)
         });
         div().px_1().child(row).into_any_element()
     }

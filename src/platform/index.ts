@@ -1,18 +1,15 @@
 import { createDemoPlatform } from './demo';
 import { createMemoryPlatform } from './memory';
-import { createTauriPlatform } from './tauri';
 import type { Platform } from './types';
 import welcome from '../assets/welcome.md?raw';
 
 export type { Platform } from './types';
 
-export function isTauri(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-}
-
+/**
+ * The web build has two platforms: a localStorage-backed sandbox (`memory`) and a
+ * scripted demo. The desktop shell is native GPUI and does not load this bundle.
+ */
 export function getPlatform(): Platform {
-  if (isTauri()) return createTauriPlatform();
-
   // Browser dev mode: a localStorage-backed sandbox with a sample document.
   // Browser dev simulates windows as tabs: ?window=<label>&space=<id>.
   const params = new URLSearchParams(location.search);

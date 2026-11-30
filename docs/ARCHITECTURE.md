@@ -4,8 +4,7 @@ How CalmMD is put together, and the rules that keep it working. Read [SPEC.md](.
 product decisions and design principles, and [CONTRIBUTING.md](../CONTRIBUTING.md) for how to work on it.
 The Rust service layer (Mordant, zspell, Takumi and ikat) is described in
 [`RUST-CORE-PLAN.md`](RUST-CORE-PLAN.md). That document also tracks the GPUI Kit shell migration.
-`apps/calmmd-gpui` is now the default desktop binary; `src-tauri` remains a one-release compatibility
-shell. Packaging is described in [`PACKAGING.md`](PACKAGING.md).
+`apps/calmmd-gpui` is the desktop binary. Packaging is described in [`PACKAGING.md`](PACKAGING.md).
 
 ## Commands
 
@@ -20,7 +19,7 @@ shell. Packaging is described in [`PACKAGING.md`](PACKAGING.md).
 | Typecheck | `npm run typecheck` |
 | Production build | `npm run app:build` (GPUI release binary) |
 | Packages | `npm run app:package` (ZIP, `.app`/DMG, tarball/`.deb`) |
-| Regenerate icons | `npx tauri icon assets/brand/calmmd-mark.svg` (then delete `src-tauri/icons/{android,ios}`) |
+| Icons | `assets/brand/calmmd-mark.svg` is the source; the desktop set lives in `apps/calmmd-gpui/resources/icons` |
 
 On Windows, Rust needs the MSVC build tools (`winget install Microsoft.VisualStudio.2022.BuildTools`
 with the VC tools workload). GPUI Kit also needs CMake. On Linux it needs a graphical session and a
@@ -29,14 +28,13 @@ working Vulkan driver; see `docs/PACKAGING.md`.
 ## Rust workspace
 
 ```text
-crates/calmmd-core/   UI-independent services, DTOs, MCP server; no Tauri or GPUI imports
-src-tauri/            one-release legacy Tauri shell and command adapters
-apps/calmmd-gpui/     default GPUI Kit shell: Dock, Actions, Entity adapters, Platform seams
+crates/calmmd-core/   UI-independent services, DTOs, MCP server; no shell imports
+apps/calmmd-gpui/     GPUI Kit shell: Dock, Actions, Entity adapters, Platform seams
 ```
 
-`AppContext` gives each shell the same data directory, event sink and window registry. Core events
-are emitted through that context, so Tauri uses `emit_to` while GPUI forwards them into an Entity
-that calls `cx.notify()`. MCP calls the same `WorkspaceRegistry` directly in both shells.
+`AppContext` gives the shell its data directory, event sink and window registry. Core events are
+emitted through that context; the GPUI shell forwards them into an Entity that calls `cx.notify()`.
+MCP calls the same `WorkspaceRegistry` directly.
 
 The GPUI preview's `editor.rs` wraps Kit's `Editor` and paints zspell/search decorations;
 `preview.rs` builds native Markdown extensions for CalmMD syntax; `theme.rs` maps the Snow/Paper
@@ -96,27 +94,18 @@ src/
   sync/scrollSync.ts  DOM driver: leader/follower, echo suppression, anchor cache, cursor marker
   core/               pure logic with no DOM and no Solid: autosave, stats, text (EOL/BOM, diff), paths
   editor/             CodeMirror extensions and the theme (colours come from CSS variables)
-  platform/           host abstraction: tauri.ts (real), memory.ts (browser dev + tests)
+  platform/           host abstraction for the web build: memory.ts (browser dev + tests), demo.ts
   ui/                 Solid components (StatusBar, TabStrip, ConfirmDialog, ConflictBanner)
   styles/             tokens.css (colour themes: Snow default light, Ink default dark, and eight more), app.css
-src-tauri/
-  src/fsops.rs        read/stat/atomic write (temp + fsync + rename, Windows retry)
-  src/kv.rs           durable key/value files in <appData>/state (drafts, session, settings)
-  src/core/           feature-flagged Rust services: Mordant Markdown parsing/rendering,
-                      CalmMD-derived syntax themes for Mordant, and zspell spellchecking with
-                      bundled English/German/French/Spanish dictionaries plus on-demand downloads
-  src/tree.rs         list_dir (folders first, natural order, skips .git/node_modules), create,
-                      rename (never overwrites), trash (OS trash via the `trash` crate)
-  src/windows.rs      SpaceClaims (window label → space id, released on window destroy), open_window
-                      (passes the space via an initialization script), focus_window, space_window
-  src/lib.rs          command registration, launch paths, single-instance handoff (emits
-                      "calmmd://open-paths" to the main window)
-  capabilities/       Explicit Tauri permissions: core event/menu/window, dialog, opener, clipboard
 ```
 
+The Rust side of that frontend lives in `crates/calmmd-core` (`fsops`, `kv`, `tree`, `search`,
+`windows`, and the `core/` services), so the browser build and the GPUI shell share one
+implementation instead of a parallel one.
+
 ### Key rules
-- **The UI never calls Tauri directly.** It goes through `Platform` (`src/platform/types.ts`).
-  This keeps the app runnable in a browser and unit-testable with `createMemoryPlatform`.
+- **The web UI never touches the host directly.** It goes through `Platform` (`src/platform/types.ts`),
+  which keeps the browser build runnable and unit-testable with `createMemoryPlatform`.
 - **One `EditorView`, many `EditorState`s.** Each tab keeps its own state (with its undo
   history) in `documents.ts`. Switching tabs calls `view.setState`. Programmatic content
   loads carry the `ExternalLoad` annotation so they don't count as edits.
@@ -217,15 +206,13 @@ src-tauri/
   Paged.js/Chromium path.
 - **Paged.js drops custom-property declarations** when it re-parses CSS. Theme CSS therefore goes in
   `<style data-pagedjs-ignore>`, and only `@page`, break and target-counter rules go through Paged.js.
-- The page sets `window.__calmmdDone` when ready. `src-tauri/src/cdp.rs` waits for it over the DevTools
-  protocol, then calls `Page.printToPDF`. Don't go back to `--virtual-time-budget`: it's racy.
+- The page sets `window.__calmmdDone` when ready, so a headless Chromium can print only after layout.
 - Grammars are lazy, so `buildBody` calls `preloadLanguages` before rendering.
 - Under Vitest, CSS `?raw` imports are empty, and `new URL(\`…${x}\`, import.meta.url)` is rewritten.
   `pdf.smoke.test.ts` reads CSS from disk.
 - Manual end-to-end check:
   `CALMMD_EXPORT_OUT=<dir> npx vitest run src/export/pdf.smoke.test.ts`, then
-  `CALMMD_PRINT_HTML=<dir>/print-paper.html CALMMD_PRINT_OUT=<dir>/out.pdf cargo test --manifest-path src-tauri/Cargo.toml prints_file_from_env -- --include-ignored`.
-  `cargo test -- --include-ignored` also runs the real pagination test (needs Edge or Chrome).
+  `cargo test -p calmmd-core -- --include-ignored` also runs the real pagination test (needs Edge or Chrome).
 - User themes: `app/themes.ts`. The CSS is injected into `<style id="calmmd-user-theme">`, and
   `data-preview-theme` always holds the *base* style (`activeBase()`).
 
@@ -245,8 +232,7 @@ src-tauri/
   `math-preview`/`diagram-preview` companions while editing (analyzeBlocks). Video images → EmbedWidget,
   which handles its own click because `ignoreEvent` hides it from CM. `refreshLive` effect re-themes diagrams.
 - Spellcheck is a compartment (`spellCompartment`) with contentDOM `spellcheck` and `lang` attributes.
-  Where the OS spellchecker answers (`src-tauri/src/spell.rs`: Windows ISpellChecker, macOS NSSpellChecker),
-  CalmMD draws the underlines itself (`editor/spelling.ts`: visible lines checked in one `spell_check_text`
+  Where a platform spellchecker answers, CalmMD draws the underlines itself (`editor/spelling.ts`: visible lines checked in one `spell_check_text`
   batch, cached by line text, code/links/math skipped, the word being typed left alone) and turns the
   webview's checker off, because its underlines vanish whenever Live mode redraws a line. The right-click
   menu lists `spell_check` suggestions and Add to Dictionary (`wordAt`, `spellingItems` in
@@ -421,15 +407,14 @@ Commit messages use the imperative mood with a short subject.
   colour button to v2 toolbars; only upgrades from before v2 reset the layout (`LAYOUT_VERSION`).
   Picking a colour with nothing selected never inserts anything: highlights just remember the colour, and text
   colour arms `editor/typingColor.ts` (the next typed text is wrapped, the cursor shows the colour).
-- Images (`core/assets.ts` pure + tested, `app/assets.ts` does the file work): pasted, dropped (Tauri file drop or
-  HTML5) and picked images are saved as files and linked **relative to the document**, in `<doc folder>/assets/` or
+- Images (`core/assets.ts` pure + tested, `app/assets.ts` does the file work): pasted, dropped (native or HTML5) and picked images are saved as files and linked **relative to the document**, in `<doc folder>/assets/` or
   `<root>/assets/` (`settings.imageFolder`; root falls back outside the root). Screenshots are named by content hash
   (`image-<12 hex>.png`, so repeats reuse one file); named files keep a cleaned name with `-2` on clashes. Untitled
   documents link absolute paths in `<appData>/pending-assets`; `documents.saveAs` calls `beforeSaveAs` →
   `assets.relocate`, which copies pending and folder-owned images next to the new file and rewrites links (others
   are re-pointed). Paste ignores images when the clipboard also has plain text (Office puts a picture of the text
-  there). Binary writes use Tauri's raw IPC body with the path in a header (`write_binary_file`).
-- Search in folder: `core/search.ts` (match rules, browser/test implementation) mirrored by `src-tauri/src/search.rs`
+  there). Binary writes go through the host adapter (`write_binary_file`).
+- Search in folder: `core/search.ts` (match rules, browser/test implementation) mirrored by `crates/calmmd-core/src/search.rs`
   (`search_files`: Markdown files only, skips hidden/tool folders, natural order, 500 hits max). The panel lives in
   the sidebar (`ui/SearchPanel.tsx`, kept mounted so the query survives tab switches).
 - Links between notes (`core/noteLinks.ts`, pure + tested): the `[[` picker (`editor/notePicker.ts`, an extra source
@@ -461,10 +446,10 @@ Commit messages use the imperative mood with a short subject.
   fade in) and can't show the sidebar's context menus (they close when the headless window blurs).
 
 ## Release and docs
-- Versions live in three places: `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`. Keep them in sync.
+- Versions live in two places: `package.json` and the `[workspace.package]` version in `Cargo.toml`. Keep them in sync.
 - `?demo` (browser build only, `platform/demo.ts`) loads a showcase folder and layout. Params: `mode`, `scheme`,
   `theme`, `sidebar` (files|outline|none), `palette` (opens the palette with a query). README screenshots come from
   `node scripts/screenshots.mjs` with `npm run dev` running. They're 2880×1800 (2× DPR) in `docs/screenshots/`.
 - `npm run preview` (port 4173, launch config `web-prod`) serves `dist` with the app's real CSP from
-  `tauri.conf.json`. Use it to check that new features don't need CSP changes. Production builds have no `__calmmd`
+  `APP_CSP` in `vite.config.ts`. Use it to check that new features don't need CSP changes. Production builds have no `__calmmd`
   global, so reach the editor via `document.querySelector('.cm-content').cmTile.view`.

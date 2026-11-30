@@ -5,6 +5,7 @@
 //! here so MCP exports no longer depend on webview string templating.
 
 use serde::Deserialize;
+use crate::core::text::escape_html;
 use serde_json::{json, Value};
 
 #[derive(Debug, Deserialize)]
@@ -101,21 +102,6 @@ fn print_size(theme: &str) -> &'static str {
         "studio" | "github" | "clear" => "10.5pt",
         _ => "10.5pt",
     }
-}
-
-fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 fn css_string(text: &str) -> String {

@@ -38,6 +38,99 @@ function tableRange(view: EditorView, dom: HTMLElement): { from: number; to: num
   return null;
 }
 
+/** The cell an event happened in, with its row and column. */
+function cellAt(event: Event): { td: HTMLElement; r: number; c: number } | null {
+  const td = (event.target as HTMLElement).closest<HTMLElement>('[data-r]');
+  return td ? { td, r: Number(td.dataset.r), c: Number(td.dataset.c) } : null;
+}
+
+/** The table element itself: one contenteditable cell per header and body slot. */
+function buildTableElement(tableOf: () => Table, raw: (r: number, c: number) => string, render: (md: string) => string): HTMLTableElement {
+  const table = tableOf();
+  const el = document.createElement('table');
+  const head = el.createTHead().insertRow();
+  const body = el.createTBody();
+  const cell = (tr: HTMLTableRowElement, tag: 'th' | 'td', r: number, c: number) => {
+    const td = document.createElement(tag);
+    td.dataset.r = String(r);
+    td.dataset.c = String(c);
+    td.contentEditable = 'true';
+    td.spellcheck = true;
+    if (table.align[c]) td.style.textAlign = table.align[c]!;
+    td.innerHTML = render(raw(r, c));
+    tr.appendChild(td);
+  };
+  table.header.forEach((_, c) => cell(head, 'th', 0, c));
+  table.rows.forEach((row, i) => {
+    const tr = body.insertRow();
+    table.header.forEach((_, c) => cell(tr, 'td', i + 1, c));
+    void row;
+  });
+  return el;
+}
+
+type TableToolbarContext = {
+  wrap: HTMLElement;
+  table: () => Table;
+  /** The cell last focused, when nothing has the focus right now. */
+  current: () => { r: number; c: number } | null;
+  cellEl: (r: number, c: number) => HTMLElement | null;
+  restructure: (next: Table, focus?: { r: number; c: number }) => void;
+};
+
+/**
+ * The bar over the table: add a row, add a column, and ⋯ for the rest (the same menu as
+ * right-click). Every button acts on the cell you are in.
+ */
+function createToolbar(ctx: TableToolbarContext): HTMLElement {
+  const table = ctx.table();
+  const bar = document.createElement('div');
+  bar.className = 'cm-live-table-bar';
+  bar.setAttribute('role', 'toolbar');
+  bar.setAttribute('aria-label', 'Table');
+  const button = (label: string, title: string, run: () => void, cls = '') => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cm-live-table-btn' + (cls ? ' ' + cls : '');
+    b.textContent = label;
+    b.title = title;
+    // mousedown, so the cell keeps its place while the button acts.
+    b.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      run();
+    };
+    return b;
+  };
+  // The cell with the focus, else the last one used, else the end of the table.
+  const here = () => {
+    const a = document.activeElement as HTMLElement | null;
+    if (a && ctx.wrap.contains(a) && a.dataset.r !== undefined) return { r: Number(a.dataset.r), c: Number(a.dataset.c) };
+    return ctx.current() ?? { r: table.rows.length, c: table.header.length - 1 };
+  };
+  const icon = (paths: string) => `<svg viewBox="0 0 16 16" aria-hidden="true">${paths}</svg>`;
+  const rowPlus = button('', 'Add a row below', () => {
+    const { r, c } = here();
+    ctx.restructure(insertRow(ctx.table(), r + 1), { r: r + 1, c });
+  }, 'icon');
+  rowPlus.innerHTML = icon('<rect x="2" y="2.5" width="12" height="7" rx="1.5"/><path d="M8 11.5v3M6.5 13h3"/>');
+  const colPlus = button('', 'Add a column to the right', () => {
+    const { r, c } = here();
+    ctx.restructure(insertColumn(ctx.table(), c + 1), { r, c: c + 1 });
+  }, 'icon');
+  colPlus.innerHTML = icon('<rect x="1.5" y="2" width="7" height="12" rx="1.5"/><path d="M11.5 8h3M13 6.5v3"/>');
+  const more = button('', 'More: align, delete', () => {
+    // Opens the cell's menu (App's right-click menu for tables) under the button.
+    const { r, c } = here();
+    const cell = ctx.cellEl(r, c);
+    const box = more.getBoundingClientRect();
+    cell?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: box.left, clientY: box.bottom + 4 }));
+  }, 'icon');
+  more.innerHTML = icon('<circle cx="3.5" cy="8" r="1.1"/><circle cx="8" cy="8" r="1.1"/><circle cx="12.5" cy="8" r="1.1"/>');
+  bar.append(rowPlus, colPlus, more);
+  return bar;
+}
+
 export class TableWidget extends WidgetType {
   constructor(
     /** Updated as the table is edited, so redraws caused by our own edits keep the DOM (and focus). */
@@ -116,110 +209,46 @@ export class TableWidget extends WidgetType {
       focusCell(nr, nc);
     };
 
-    const draw = () => {
-      wrap.textContent = '';
-      const el = document.createElement('table');
-      const head = el.createTHead().insertRow();
-      const body = el.createTBody();
-      const cell = (tr: HTMLTableRowElement, tag: 'th' | 'td', r: number, c: number) => {
-        const td = document.createElement(tag);
-        td.dataset.r = String(r);
-        td.dataset.c = String(c);
-        td.contentEditable = 'true';
-        td.spellcheck = true;
-        if (table.align[c]) td.style.textAlign = table.align[c]!;
-        td.innerHTML = render(raw(r, c));
-        tr.appendChild(td);
-      };
-      table.header.forEach((_, c) => cell(head, 'th', 0, c));
-      table.rows.forEach((row, i) => {
-        const tr = body.insertRow();
-        table.header.forEach((_, c) => cell(tr, 'td', i + 1, c));
-        void row;
-      });
-      wrap.appendChild(el);
-      wrap.appendChild(toolbar());
-    };
-
     // A small toolbar over the table: it acts on the cell you're in (or the table's end).
     let current: { r: number; c: number } | null = null;
-    const toolbar = () => {
-      const bar = document.createElement('div');
-      bar.className = 'cm-live-table-bar';
-      bar.setAttribute('role', 'toolbar');
-      bar.setAttribute('aria-label', 'Table');
-      const button = (label: string, title: string, run: () => void, cls = '') => {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'cm-live-table-btn' + (cls ? ' ' + cls : '');
-        b.textContent = label;
-        b.title = title;
-        // mousedown, so the cell keeps its place while the button acts.
-        b.onmousedown = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          run();
-        };
-        return b;
-      };
-      // The cell with the focus, else the last one used, else the end of the table.
-      const here = () => {
-        const a = document.activeElement as HTMLElement | null;
-        if (a && wrap.contains(a) && a.dataset.r !== undefined) return { r: Number(a.dataset.r), c: Number(a.dataset.c) };
-        return current ?? { r: table.rows.length, c: table.header.length - 1 };
-      };
-      // Icons only: add a row, add a column, and ⋯ for the rest (the same menu as right-click).
-      const icon = (paths: string) => `<svg viewBox="0 0 16 16" aria-hidden="true">${paths}</svg>`;
-      const rowPlus = button('', 'Add a row below', () => {
-        const { r, c } = here();
-        restructure(insertRow(table, r + 1), { r: r + 1, c });
-      }, 'icon');
-      rowPlus.innerHTML = icon('<rect x="2" y="2.5" width="12" height="7" rx="1.5"/><path d="M8 11.5v3M6.5 13h3"/>');
-      const colPlus = button('', 'Add a column to the right', () => {
-        const { r, c } = here();
-        restructure(insertColumn(table, c + 1), { r, c: c + 1 });
-      }, 'icon');
-      colPlus.innerHTML = icon('<rect x="1.5" y="2" width="7" height="12" rx="1.5"/><path d="M11.5 8h3M13 6.5v3"/>');
-      const more = button('', 'More: align, delete', () => {
-        // Opens the cell's menu (App's right-click menu for tables) under the button.
-        const { r, c } = here();
-        const cell = cellEl(r, c);
-        const box = more.getBoundingClientRect();
-        cell?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: box.left, clientY: box.bottom + 4 }));
-      }, 'icon');
-      more.innerHTML = icon('<circle cx="3.5" cy="8" r="1.1"/><circle cx="8" cy="8" r="1.1"/><circle cx="12.5" cy="8" r="1.1"/>');
-      bar.append(rowPlus, colPlus, more);
-      return bar;
+    const draw = () => {
+      wrap.textContent = '';
+      wrap.appendChild(buildTableElement(() => table, raw, render));
+      wrap.appendChild(
+        createToolbar({
+          wrap,
+          table: () => table,
+          current: () => current,
+          cellEl,
+          restructure,
+        }),
+      );
     };
     draw();
 
-    const at = (e: Event) => {
-      const td = (e.target as HTMLElement).closest<HTMLElement>('[data-r]');
-      return td ? { td, r: Number(td.dataset.r), c: Number(td.dataset.c) } : null;
-    };
     wrap.addEventListener('focusin', (e) => {
-      const hit = at(e);
+      const hit = cellAt(e);
       if (hit) current = { r: hit.r, c: hit.c };
       if (!hit || hit.td.classList.contains('editing')) return;
       hit.td.classList.add('editing');
       hit.td.textContent = raw(hit.r, hit.c); // the cell's Markdown while editing it
     });
     wrap.addEventListener('input', (e) => {
-      const hit = at(e);
+      const hit = cellAt(e);
       if (!hit) return;
       setRaw(hit.r, hit.c, escapePipes(hit.td.textContent ?? ''));
       clearTimeout(timer);
       timer = setTimeout(commit, 400);
     });
     wrap.addEventListener('focusout', (e) => {
-      const hit = at(e);
+      const hit = cellAt(e);
       if (!hit) return;
       hit.td.classList.remove('editing');
       hit.td.innerHTML = render(raw(hit.r, hit.c));
       commit();
     });
     wrap.addEventListener('keydown', (e) => {
-      const hit = at(e);
+      const hit = cellAt(e);
       if (!hit) return;
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
@@ -257,7 +286,7 @@ export class TableWidget extends WidgetType {
     });
     // Pasted text goes in as plain text (a cell holds one line).
     wrap.addEventListener('paste', (e) => {
-      if (!at(e)) return;
+      if (!cellAt(e)) return;
       e.preventDefault();
       const text = e.clipboardData?.getData('text/plain').replace(/\s*\n\s*/g, ' ') ?? '';
       document.execCommand('insertText', false, text);

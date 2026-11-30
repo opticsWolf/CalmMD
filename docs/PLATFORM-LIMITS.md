@@ -1,7 +1,7 @@
 # GPUI Kit platform limits
 
-This document records the platform boundary for the GPUI preview shell. The Tauri shell remains
-the shipped binary until the cutover gate.
+This document records the platform boundary for the GPUI shell, which is the shipped desktop
+binary.
 
 ## Menus
 
@@ -33,5 +33,5 @@ the shipped binary until the cutover gate.
   browser-only diagram comparisons.
 - Linux Wayland is not supported by `gpui-webview`; the native preview must remain sufficient
   there.
-- Paged.js/Chromium export remains an explicit comparison path in the legacy Tauri shell. The GPUI
+- Paged.js/Chromium export remains an explicit comparison path in the browser build only. The GPUI
   core export path uses Takumi by default and does not launch a browser.

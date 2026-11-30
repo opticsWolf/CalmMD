@@ -31,6 +31,29 @@ struct Marks {
     code: bool,
 }
 
+/// Applies the emphasis or link carried by `node` on top of `style`.
+fn style_under(node: &Node, style: Marks) -> Option<Marks> {
+    match node {
+        Node::Strong(_) => Some(Marks {
+            bold: true,
+            ..style
+        }),
+        Node::Emphasis(_) => Some(Marks {
+            italic: true,
+            ..style
+        }),
+        Node::Delete(_) => Some(Marks {
+            strike: true,
+            ..style
+        }),
+        Node::Link(_) | Node::LinkReference(_) => Some(Marks {
+            link: true,
+            ..style
+        }),
+        _ => None,
+    }
+}
+
 impl Projection {
     pub fn new(source: &str, references: &str) -> Self {
         let mut options = ParseOptions::gfm();
@@ -109,87 +132,14 @@ impl Projection {
     }
 
     fn collect(&mut self, node: &Node, source_text: &str, mut style: Marks) {
-        match node {
-            Node::Strong(_) => style.bold = true,
-            Node::Emphasis(_) => style.italic = true,
-            Node::Delete(_) => style.strike = true,
-            Node::Link(_) | Node::LinkReference(_) => style.link = true,
-            Node::Text(text) => {
-                if let Some(position) = &text.position {
-                    let source = position.start.offset..position.end.offset;
-                    if let Some(raw) = source_text.get(source.clone()) {
-                        let mut spans = marks(raw).peekable();
-                        if spans.peek().is_none() {
-                            self.push_text(&text.value, source, style);
-                        } else {
-                            let mut cursor = 0;
-                            for mark in spans {
-                                self.push_fragment(
-                                    raw,
-                                    source.start,
-                                    cursor..mark.whole.start,
-                                    style,
-                                );
-                                self.push_fragment(
-                                    raw,
-                                    source.start,
-                                    mark.body,
-                                    Marks {
-                                        marker: Some(crate::preview::marks::highlight_color(
-                                            mark.color,
-                                        )),
-                                        ..style
-                                    },
-                                );
-                                cursor = mark.whole.end;
-                            }
-                            self.push_fragment(raw, source.start, cursor..raw.len(), style);
-                        }
-                    }
-                }
-                return;
-            }
-            Node::InlineCode(code) => {
-                if let Some(position) = &code.position {
-                    let start = position.start.offset;
-                    let end = position.end.offset;
-                    if let Some(raw) = source_text.get(start..end) {
-                        let delimiter = raw.bytes().take_while(|&b| b == b'`').count();
-                        let inner = &raw[delimiter..raw.len() - delimiter];
-                        if inner == code.value {
-                            self.push_text(
-                                inner,
-                                start + delimiter..end - delimiter,
-                                Marks {
-                                    code: true,
-                                    ..style
-                                },
-                            );
-                            return;
-                        }
-                    }
-                }
-                self.text.push_str(&code.value);
-                return;
-            }
-            // The source of inline media and formulas stays protected.
-            Node::InlineMath(_) | Node::Image(_) | Node::ImageReference(_) => {
-                self.text.push_str(&match node {
-                    Node::Image(image) => image.alt.clone(),
-                    Node::ImageReference(image) => image.alt.clone(),
-                    Node::InlineMath(math) => crate::preview::math::editable_text(&math.value),
-                    _ => node.to_string(),
-                });
-                return;
-            }
-            Node::Html(_) => return,
-            Node::Definition(_)
-            | Node::FootnoteDefinition(_)
-            | Node::Yaml(_)
-            | Node::Code(_)
-            | Node::Math(_) => return,
-            Node::Break(_) => self.text.push('\n'),
-            _ => {}
+        if let Some(styled) = style_under(node, style) {
+            style = styled;
+        }
+        if self.collect_leaf(node, source_text, style) {
+            return;
+        }
+        if matches!(node, Node::Break(_)) {
+            self.text.push('\n');
         }
         let paragraph = matches!(
             node,
@@ -198,23 +148,122 @@ impl Projection {
         if paragraph && !self.text.is_empty() && !self.text.ends_with('\n') {
             self.text.push('\n');
         }
-        if let Some(children) = node.children() {
-            let mut marker = style.marker;
-            let mut stack = Vec::new();
-            for child in children {
-                if let Node::Html(html) = child {
-                    match crate::preview::marks::mark_tag(&html.value) {
-                        Some(Some(color)) => {
-                            stack.push(marker);
-                            marker = Some(color);
-                        }
-                        Some(None) => marker = stack.pop().unwrap_or(style.marker),
-                        None => {}
-                    }
-                    continue;
-                }
-                self.collect(child, source_text, Marks { marker, ..style });
+        self.collect_children(node, source_text, style);
+    }
+
+    /// Pushes the text of a leaf node; `true` when the node was fully handled and
+    /// its children must not be walked.
+    fn collect_leaf(&mut self, node: &Node, source_text: &str, style: Marks) -> bool {
+        match node {
+            Node::Text(text) => {
+                self.collect_text(text, source_text, style);
+                true
             }
+            Node::InlineCode(code) => {
+                self.collect_inline_code(code, source_text, style);
+                true
+            }
+            // The source of inline media and formulas stays protected.
+            Node::InlineMath(_) | Node::Image(_) | Node::ImageReference(_) => {
+                self.collect_protected(node);
+                true
+            }
+            Node::Html(_) => true,
+            Node::Definition(_)
+            | Node::FootnoteDefinition(_)
+            | Node::Yaml(_)
+            | Node::Code(_)
+            | Node::Math(_) => true,
+            _ => false,
+        }
+    }
+
+    fn collect_text(&mut self, text: &markdown::mdast::Text, source_text: &str, style: Marks) {
+        let Some(position) = &text.position else {
+            return;
+        };
+        let source = position.start.offset..position.end.offset;
+        let Some(raw) = source_text.get(source.clone()) else {
+            return;
+        };
+        let mut spans = marks(raw).peekable();
+        if spans.peek().is_none() {
+            self.push_text(&text.value, source, style);
+            return;
+        }
+        let mut cursor = 0;
+        for mark in spans {
+            self.push_fragment(raw, source.start, cursor..mark.whole.start, style);
+            self.push_fragment(
+                raw,
+                source.start,
+                mark.body,
+                Marks {
+                    marker: Some(crate::preview::marks::highlight_color(mark.color)),
+                    ..style
+                },
+            );
+            cursor = mark.whole.end;
+        }
+        self.push_fragment(raw, source.start, cursor..raw.len(), style);
+    }
+
+    fn collect_inline_code(
+        &mut self,
+        code: &markdown::mdast::InlineCode,
+        source_text: &str,
+        style: Marks,
+    ) {
+        if let Some(position) = &code.position {
+            let start = position.start.offset;
+            let end = position.end.offset;
+            if let Some(raw) = source_text.get(start..end) {
+                let delimiter = raw.bytes().take_while(|&b| b == b'`').count();
+                let inner = &raw[delimiter..raw.len() - delimiter];
+                if inner == code.value {
+                    self.push_text(
+                        inner,
+                        start + delimiter..end - delimiter,
+                        Marks {
+                            code: true,
+                            ..style
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+        self.text.push_str(&code.value);
+    }
+
+    fn collect_protected(&mut self, node: &Node) {
+        self.text.push_str(&match node {
+            Node::Image(image) => image.alt.clone(),
+            Node::ImageReference(image) => image.alt.clone(),
+            Node::InlineMath(math) => crate::preview::math::editable_text(&math.value),
+            _ => node.to_string(),
+        });
+    }
+
+    fn collect_children(&mut self, node: &Node, source_text: &str, style: Marks) {
+        let Some(children) = node.children() else {
+            return;
+        };
+        let mut marker = style.marker;
+        let mut stack = Vec::new();
+        for child in children {
+            if let Node::Html(html) = child {
+                match crate::preview::marks::mark_tag(&html.value) {
+                    Some(Some(color)) => {
+                        stack.push(marker);
+                        marker = Some(color);
+                    }
+                    Some(None) => marker = stack.pop().unwrap_or(style.marker),
+                    None => {}
+                }
+                continue;
+            }
+            self.collect(child, source_text, Marks { marker, ..style });
         }
     }
 

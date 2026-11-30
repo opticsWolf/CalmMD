@@ -7,6 +7,9 @@ use gpui_kit::{
 
 const TOKENS: &str = include_str!("../../../src/styles/tokens.css");
 const KEY: &str = "gpui-color-theme";
+const TEXT_SCALE_KEY: &str = "gpui-text-scale";
+pub const MIN_TEXT_SCALE: u32 = 80;
+pub const MAX_TEXT_SCALE: u32 = 140;
 
 pub const PALETTES: &[(&str, &str, bool)] = &[
     ("snow", "Snow", false),
@@ -29,6 +32,7 @@ pub const PALETTES: &[(&str, &str, bool)] = &[
 struct Appearance {
     context: calmmd_core::AppContext,
     selected: &'static str,
+    text_scale: u32,
 }
 impl Global for Appearance {}
 
@@ -39,7 +43,17 @@ pub fn init(cx: &mut App, context: calmmd_core::AppContext) {
         .map(|entry| entry.0)
         .find(|id| Some(*id) == saved.as_deref())
         .unwrap_or("snow");
-    cx.set_global(Appearance { context, selected });
+    let text_scale = calmmd_core::kv::read(&context, TEXT_SCALE_KEY)
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(100)
+        .clamp(MIN_TEXT_SCALE, MAX_TEXT_SCALE);
+    cx.set_global(Appearance {
+        context,
+        selected,
+        text_scale,
+    });
     apply(cx, selected);
 }
 
@@ -52,6 +66,34 @@ pub fn choose(cx: &mut App, id: &'static str) {
     appearance.selected = id;
     let _ = calmmd_core::kv::write(&appearance.context, KEY, id);
     apply(cx, id);
+}
+
+pub fn text_scale(cx: &App) -> u32 {
+    cx.global::<Appearance>().text_scale
+}
+
+pub fn set_text_scale(cx: &mut App, percent: u32) {
+    let percent = percent.clamp(MIN_TEXT_SCALE, MAX_TEXT_SCALE);
+    if text_scale(cx) != percent {
+        cx.global_mut::<Appearance>().text_scale = percent;
+        Theme::update(cx, |theme| apply_text_scale(theme, percent));
+        cx.refresh_windows();
+    }
+}
+
+pub fn save_text_scale(cx: &App) {
+    let appearance = cx.global::<Appearance>();
+    let _ = calmmd_core::kv::write(
+        &appearance.context,
+        TEXT_SCALE_KEY,
+        &appearance.text_scale.to_string(),
+    );
+}
+
+fn apply_text_scale(theme: &mut Theme, percent: u32) {
+    let scale = percent as f32 / 100.;
+    theme.font_size = px(16. * scale);
+    theme.mono_font_size = px(18. * scale);
 }
 
 pub fn toggle(cx: &mut App) {
@@ -100,7 +142,7 @@ pub fn css_color(value: &str) -> Option<Hsla> {
     })
 }
 
-fn block(selector: &str) -> &str {
+fn block(selector: &str) -> &'static str {
     TOKENS
         .split_once(selector)
         .and_then(|(_, rest)| rest.split_once('}'))
@@ -114,13 +156,15 @@ fn token<'a>(block: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-fn apply(cx: &mut App, id: &str) {
-    let dark = PALETTES.iter().any(|entry| entry.0 == id && entry.2);
-    let mode = if dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
+pub fn swatches(id: &str, dark: bool) -> [Hsla; 2] {
+    let color = palette_colors(id, dark);
+    [
+        color("--bg", rgb(0xffffff).into()),
+        color("--accent", rgb(0x397dc5).into()),
+    ]
+}
+
+fn palette_colors(id: &str, dark: bool) -> impl Fn(&str, Hsla) -> Hsla {
     let snow = block(":root {");
     let ink = block(":root[data-theme='dark'] {");
     let palette_selector = format!(
@@ -128,18 +172,27 @@ fn apply(cx: &mut App, id: &str) {
         if dark { "[data-theme='dark']" } else { "" }
     );
     let palette = block(&palette_selector);
-    let color = |key, fallback| {
+    move |key, fallback| {
         token(palette, key)
             .or_else(|| dark.then(|| token(ink, key)).flatten())
             .or_else(|| token(snow, key))
             .and_then(css_color)
             .unwrap_or(fallback)
-    };
+    }
+}
 
+fn apply(cx: &mut App, id: &str) {
+    let dark = PALETTES.iter().any(|entry| entry.0 == id && entry.2);
+    let mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    let color = palette_colors(id, dark);
     Theme::change(mode, None, cx);
+    let percent = text_scale(cx);
     Theme::update(cx, |theme| {
-        theme.font_size = px(16.);
-        theme.mono_font_size = px(18.);
+        apply_text_scale(theme, percent);
         theme.radius = px(8.);
         theme.radius_lg = px(10.);
         theme.background = color("--bg", theme.background);
@@ -164,6 +217,8 @@ fn apply(cx: &mut App, id: &str) {
         theme.sidebar_border = theme.border;
         theme.button = theme.muted;
         theme.button_foreground = theme.foreground;
-        theme.input = theme.background;
+        // GPUI uses this token for both resting input borders and unchecked
+        // indicators, including controls on raised dialog and popover surfaces.
+        theme.input = theme.foreground.opacity(if dark { 0.40 } else { 0.34 });
     });
 }

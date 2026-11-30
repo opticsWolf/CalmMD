@@ -153,6 +153,18 @@ impl LibraryProvider {
         #[cfg(not(feature = "okfgraph-library"))]
         { let _ = (library_id, note_id, expected_revision, markdown); Err("This CalmMD build does not include the OKFGraph library.".into()) }
     }
+
+    /// Runs one OKFGraph operation through the app's single library handle and
+    /// returns the canonical envelope text, so the `okf_*` tools can pass it on
+    /// unchanged.
+    fn op(&self, op: &str, params: serde_json::Map<String, serde_json::Value>) -> Result<String, String> {
+        #[cfg(feature = "okfgraph-library")]
+        {
+            self.library()?.call_op(op, params)
+        }
+        #[cfg(not(feature = "okfgraph-library"))]
+        { let _ = (op, params); Err("This CalmMD build does not include the OKFGraph library.".into()) }
+    }
 }
 
 #[cfg(feature = "okfgraph-library")]

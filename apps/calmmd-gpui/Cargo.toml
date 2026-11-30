@@ -9,7 +9,7 @@ default-run = "calmmd-gpui"
 
 [features]
 okfgraph-library = ["calmmd-core/okfgraph-library"]
-research-agent = ["okfgraph-library", "dep:futures", "dep:rig-agent", "dep:rig-core", "dep:rig-memory", "dep:rig-reqwest", "dep:base64", "dep:image"]
+research-agent = ["okfgraph-library", "dep:futures", "dep:rig-agent", "dep:rig-core", "dep:rig-memory", "dep:rig-reqwest", "dep:base64", "dep:chrono", "dep:gossamer"]
 
 [dependencies]
 gpui-kit = { version = "=0.10.0", features = ["syntect"] }
@@ -24,10 +24,12 @@ tokio = { version = "1", features = ["sync", "rt", "time"] }
 futures = { version = "0.3", optional = true }
 rig-agent = { version = "=0.47.0", default-features = false, optional = true }
 rig-core = { version = "=0.47.0", default-features = false, features = ["reqwest", "rustls"], optional = true }
-rig-memory = { version = "=0.47.0", default-features = false, optional = true }
+rig-memory = { version = "=0.47.0", default-features = false, features = ["fs"], optional = true }
 rig-reqwest = { version = "=0.47.0", default-features = false, features = ["rustls"], optional = true }
 base64 = { version = "0.22", optional = true }
-image = { version = "=0.25.10", default-features = false, features = ["png", "bmp", "jpeg", "webp", "gif"], optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+gossamer = { package = "gossamer-web", version = "=0.13.0", default-features = false, optional = true }
+image = { version = "=0.25.10", default-features = false, features = ["png", "bmp", "jpeg", "webp", "gif"] }
 rfd = "0.15"
 markdown = "1.0"
 mordant = { version = "0.10.1", features = ["math"] }
@@ -37,6 +39,13 @@ fs2 = "0.4"
 dirs = "6"
 
 tempfile = "3"
+docx-rs = "0.4.22"
+rust_xlsxwriter = "0.99.1"
+ppt-rs = { version = "0.2.38", features = ["markdown"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+rig-core = { version = "=0.47.0", default-features = false, features = ["test-utils"] }
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }

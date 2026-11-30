@@ -1,7 +1,7 @@
 name: Release
 
-# Push a tag like v1.0.0 (matching the version in package.json, Cargo.toml and tauri.conf.json)
-# to build installers for every platform and attach them to a draft GitHub release.
+# Push a tag like v1.1.0 (matching the version in package.json and Cargo.toml)
+# to build packages for every platform and attach them to a draft GitHub release.
 on:
   push:
     tags: ['v*']
@@ -17,85 +17,57 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS (Apple silicon + Intel)
+          - name: macOS (Apple silicon)
             os: macos-latest
-            args: --target universal-apple-darwin
           - name: Windows x64
             os: windows-latest
-            args: ''
-          - name: Windows ARM64
-            os: windows-latest
-            args: --target aarch64-pc-windows-msvc --bundles nsis
           - name: Linux x64
             os: ubuntu-22.04
-            args: ''
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Linux system libraries
+      # GPUI paints with wgpu (Vulkan on Linux) and needs a windowing stack to link against.
+      - name: Linux build libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y build-essential cmake clang pkg-config \
+            libxkbcommon-dev libwayland-dev libxcb1-dev libx11-xcb-dev \
+            libvulkan-dev libgl1-mesa-dev libfontconfig1-dev libssl-dev
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ contains(matrix.args, 'universal') && 'aarch64-apple-darwin,x86_64-apple-darwin' || contains(matrix.args, 'aarch64-pc-windows') && 'aarch64-pc-windows-msvc' || '' }}
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
 
-      - run: npm ci
+      # `app:package` builds the release binary itself, then stages and archives it.
+      - name: Build and package
+        run: npm run app:package
 
-      # Code signing is optional: add these repository secrets to sign builds.
-      #   macOS: APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY, APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID
-      #   Windows (Authenticode): configure bundle.windows.signCommand in tauri.conf.json
-      # macOS: sign and notarize when the Apple secrets exist. Without them, an empty APPLE_CERTIFICATE
-      # would make the build try to import nothing and fail, so only set what's there. Unsigned builds
-      # get an ad-hoc signature ("-"): Apple silicon refuses to open apps with none at all.
-      - name: macOS signing settings
-        if: runner.os == 'macOS'
-        env:
-          CERT: ${{ secrets.APPLE_CERTIFICATE }}
-          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          ID: ${{ secrets.APPLE_ID }}
-          PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+      - name: Stage artifacts
+        shell: bash
         run: |
-          if [ -n "$CERT" ]; then
-            {
-              echo "APPLE_CERTIFICATE=$CERT"
-              echo "APPLE_CERTIFICATE_PASSWORD=$CERT_PASSWORD"
-              echo "APPLE_SIGNING_IDENTITY=$IDENTITY"
-              echo "APPLE_ID=$ID"
-              echo "APPLE_PASSWORD=$PASSWORD"
-              echo "APPLE_TEAM_ID=$TEAM"
-            } >> "$GITHUB_ENV"
-          else
-            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
-          fi
+          mkdir -p release-assets
+          find dist -maxdepth 1 -type f \
+            \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.dmg' -o -name '*.deb' \) \
+            -exec cp {} release-assets/ \;
+          ls -l release-assets
 
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: softprops/action-gh-release@v2
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: CalmMD ${{ github.ref_name }}
-          releaseBody: |
+          tag_name: ${{ github.ref_name }}
+          name: CalmMD ${{ github.ref_name }}
+          draft: true
+          prerelease: false
+          body: |
             See the assets below to download CalmMD for your platform.
 
-            - **Windows**: the `.exe` (per-user installer) or `.msi`
-            - **macOS**: the `.dmg` (universal: Apple silicon and Intel)
-            - **Linux**: `.AppImage`, `.deb` or `.rpm`
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.args }}
+            - **Windows**: the `.zip` (unpack, then run `install.ps1` or `calmmd-gpui.exe`)
+            - **macOS**: the `.app.tar.gz` or `.dmg`
+            - **Linux**: the `.tar.gz` or `.deb`
+          files: release-assets/*
 
   # SHA256SUMS for every asset: the install scripts, winget, Scoop and Homebrew verify downloads with it.
   checksums:

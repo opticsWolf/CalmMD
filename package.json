@@ -13,14 +13,11 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:rust": "cargo test --workspace",
-    "tauri": "tauri",
     "app:dev": "cargo run -p calmmd-gpui",
     "app:build": "cargo build --release -p calmmd-gpui",
     "site": "node scripts/build-site.mjs",
     "app:gpui": "cargo run -p calmmd-gpui",
     "app:package": "node scripts/package-gpui.mjs",
-    "app:dev:legacy": "tauri dev",
-    "app:build:legacy": "tauri build",
     "test:mcp": "node scripts/mcp-smoke.mjs",
     "app:mcp:headless": "cargo run -p calmmd-core --bin calmmd-mcp --"
   },
@@ -39,10 +36,6 @@
     "@fontsource-variable/literata": "^5.2.5",
     "@lezer/highlight": "^1.2.1",
     "@takumi-rs/helpers": "^2.20.0",
-    "@tauri-apps/api": "^2.5.0",
-    "@tauri-apps/plugin-clipboard-manager": "^2.5.0",
-    "@tauri-apps/plugin-dialog": "^2.2.2",
-    "@tauri-apps/plugin-opener": "^2.7.3",
     "dompurify": "^3.4.17",
     "katex": "^0.19.1",
     "markdown-it": "^15.0.3",
@@ -60,7 +53,6 @@
     "turndown-plugin-gfm": "^1.0.2"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.5.0",
     "@types/katex": "^0.16.8",
     "@types/markdown-it": "^14.2.0",
     "@types/markdown-it-footnote": "^3.0.4",

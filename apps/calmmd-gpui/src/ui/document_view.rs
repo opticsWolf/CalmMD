@@ -531,13 +531,13 @@ impl InlineLayout {
         width: Pixels,
     ) -> Self {
         let heading = projection.and_then(|projection| projection.heading);
-        let size = px(zoom
+        let size = window.rem_size() * zoom
             * match heading {
-                Some(1) => 32.,
-                Some(2) => 26.,
-                Some(3) => 22.,
-                _ => 18.,
-            });
+                Some(1) => 2.,
+                Some(2) => 1.625,
+                Some(3) => 1.375,
+                _ => 1.125,
+            };
         let runs = [TextRun {
             len: text.len(),
             font: Font {
@@ -680,7 +680,7 @@ impl Render for DocumentView {
             .px(px(if paper { 64. } else { 30. }))
             .py(px(30.))
             .font_family("Georgia")
-            .text_size(px(18. * self.zoom))
+            .text_size(rems(1.125 * self.zoom))
             .when(paper, |page| {
                 page.min_h(px(880.))
                     .border_1()

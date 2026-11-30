@@ -254,8 +254,10 @@ state remains in the Rust core services.
 
 ## 5. Proposed module layout
 
+> Historical: this section records the layout as proposed. The code now lives under
+> `crates/calmmd-core/src/` and the Tauri shell is gone; see section 11.2.
+
 ```text
-src-tauri/src/
   core/
     mod.rs
     dto.rs            // shared serde DTOs used by commands and MCP
@@ -572,15 +574,14 @@ Documentation prose from GPUI Kit is CC BY 4.0; this plan summarises rather than
 ### 11.2 Repository shape
 
 ```text
-crates/calmmd-core/       pure Rust services + MCP; no Tauri or GPUI imports
+crates/calmmd-core/       pure Rust services + MCP; no shell imports
 apps/calmmd-gpui/         GPUI Kit shell, actions, views, platform seams
-apps/calmmd-tauri/        legacy shell, frozen until cutover
-src/                      existing Solid/CodeMirror UI, frozen until cutover
+src/                      web build (browser dev, demos, unit tests)
 ```
 
-The first migration slice has been landed: `src-tauri/src/core`, `mcp`, `fsops`, `tree`, `search`,
-`export` and `kv` now live in `crates/calmmd-core`. Tauri-specific command wrappers and OS/browser
-adapters stay in the legacy app until their GPUI replacements exist.
+The migration is complete: the former `src-tauri` `core`, `mcp`, `fsops`, `tree`, `search`, `export`
+and `kv` modules live in `crates/calmmd-core`, and the Tauri shell and its `src/platform/tauri.ts`
+adapter have been deleted.
 
 ### 11.3 Decision gates
 
@@ -715,10 +716,11 @@ Cargo feature.
   one release, then delete `apps/calmmd-tauri`, `src/`, Tauri capabilities and `tauri.conf.json`.
 - Remove TypeScript tooling and dependencies only after the release confirms parity.
 - Update README, CONTRIBUTING, SPEC, ARCHITECTURE, MCP docs and THIRD_PARTY_LICENSES.
-- **Implementation:** `apps/calmmd-gpui` is the workspace default member and
-  `npm run app:dev`/`app:build` target it. `src-tauri` stays available for one release through
-  `app:dev:legacy`/`app:build:legacy`. README, CONTRIBUTING, SPEC, ARCHITECTURE, MCP docs and licence
-  notes were updated; `docs/PACKAGING.md` records identity, resources and signing.
+- **Implementation:** `apps/calmmd-gpui` is the workspace default member and the
+  `npm run app:dev`/`app:build` target. The Tauri shell, `tauri.conf.json`, its capabilities and
+  `src/platform/tauri.ts` are deleted; the release workflow builds the GPUI packages instead.
+  README, CONTRIBUTING, SPEC, ARCHITECTURE, MCP docs and licence notes were updated;
+  `docs/PACKAGING.md` records identity, resources and signing.
 - **Gate:** default CI no longer builds Tauri artifacts. The remaining release gate is the transitive
   MPL-2.0 dependency finding in `THIRD_PARTY_LICENSES.md`; until it is resolved, this is a source
   cutover rather than a public-release cutover.

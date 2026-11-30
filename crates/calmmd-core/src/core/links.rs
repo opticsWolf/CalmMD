@@ -1,24 +1,8 @@
 //! Link rewriting used when a note moves. Port of the relevant part of `src/core/noteLinks.ts`.
 
 use super::paths::{basename, dirname, is_markdown_path, path_key};
+use crate::core::text::percent_decode;
 
-fn decode_link_path(url: &str) -> String {
-    let bytes = url.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&url[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
 fn markdown_url(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
@@ -76,7 +60,7 @@ pub fn resolve_link(url: &str, doc_dir: &str) -> Option<String> {
     {
         return None;
     }
-    let path = decode_link_path(url);
+    let path = percent_decode(url);
     if path.starts_with('/') || is_windowsish(&path) {
         return Some(path);
     }

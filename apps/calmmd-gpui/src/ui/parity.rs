@@ -405,8 +405,9 @@ fn interface_language(_: Entity<AppView>, window: &mut Window, cx: &mut App) {
     choices(window, cx, "Interface Language", entries);
 }
 
-fn appearance(_: Entity<AppView>, window: &mut Window, cx: &mut App) {
-    super::appearance_dialog(window, cx);
+fn appearance(view: Entity<AppView>, _: &mut Window, cx: &mut App) {
+    let status = view.read(cx).status.clone();
+    status.update(cx, |status, cx| status.open_menu(StatusMenu::Appearance, cx));
 }
 
 fn help(window: &mut Window, cx: &mut App, title: &'static str, lines: &'static [&'static str]) {
@@ -427,6 +428,16 @@ type ChoiceAction = Rc<dyn Fn(&mut Window, &mut App)>;
 type Choice = (String, ChoiceAction);
 
 fn choices(window: &mut Window, cx: &mut App, title: &'static str, entries: Vec<Choice>) {
+    choices_at(window, cx, title, entries, None);
+}
+
+fn choices_at(
+    window: &mut Window,
+    cx: &mut App,
+    title: &'static str,
+    entries: Vec<Choice>,
+    placement: Option<DialogPlacement>,
+) {
     let filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, "Filter")));
     let handle = window.window_handle();
     let subscription = cx.subscribe(
@@ -439,6 +450,11 @@ fn choices(window: &mut Window, cx: &mut App, title: &'static str, entries: Vec<
     );
     let first_render = std::cell::Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
+        let dialog = if let Some(placement) = &placement {
+            placement.apply(dialog, window.rem_size() * 28., px(450.), window, cx)
+        } else {
+            dialog
+        };
         let _subscription = &subscription;
         if first_render.replace(false) {
             filter.read(cx).focus_handle(cx).focus(window, cx);
@@ -478,11 +494,16 @@ fn choices(window: &mut Window, cx: &mut App, title: &'static str, entries: Vec<
 }
 
 fn command_palette(_: Entity<AppView>, window: &mut Window, cx: &mut App) {
+    open_command_palette(false, window, cx);
+}
+
+pub(super) fn open_command_palette(from_button: bool, window: &mut Window, cx: &mut App) {
+    let placement = from_button.then(|| DialogPlacement::near(window));
     let mut entries = Vec::new();
     for menu in localized_menus(cx) {
         collect_menu_commands(menu, &mut entries);
     }
-    choices(window, cx, "Command Palette", entries);
+    choices_at(window, cx, "Command Palette", entries, placement);
 }
 
 fn collect_menu_commands(menu: Menu, entries: &mut Vec<Choice>) {
@@ -624,13 +645,11 @@ struct ExportOption {
     values: &'static [&'static str],
 }
 
-pub(super) fn export_options(view: Entity<AppView>, window: &mut Window, cx: &mut App, pdf: bool) {
+pub(super) fn export_options(view: Entity<AppView>, window: &mut Window, cx: &mut App, pdf: bool, key: Option<&str>) {
     let state = view.read(cx).state.clone();
-    let Some(path) = state.read(cx).active().map(str::to_owned) else {
-        state.update(cx, |state, cx| {
-            state.set_message("Open a document before exporting.".into(), cx)
-        });
-        return;
+    let note = match office::note(state.read(cx), key) {
+        Ok(note) => Rc::new(note),
+        Err(error) => {state.update(cx, |s,cx| s.set_message(error,cx));return;}
     };
     let prefs = Rc::new(std::cell::RefCell::new(
         calmmd_core::core::export::prefs::resolve_prefs(None),
@@ -722,23 +741,17 @@ pub(super) fn export_options(view: Entity<AppView>, window: &mut Window, cx: &mu
             content = content.child(Input::new(&author));
         }
         let export_prefs = prefs.clone();
-        let path = path.clone();
-        let state = state.clone();
+        let note = note.clone();
         let view = view.clone();
         let author = author.clone();
         dialog.title(tr(cx, if pdf { "Export PDF" } else { "Export HTML" })).child(content)
             .footer(div().h_flex().justify_end().gap_2()
                 .child(Button::new("cancel-export").label(tr(cx, "Cancel")).on_click(|_, window, cx| window.close_dialog(cx)))
                 .child(Button::new("confirm-export").label(tr(cx, "Export...")).primary().on_click(move |_, window, cx| {
-                    if state.read(cx).active() != Some(path.as_str()) {
-                        state.update(cx, |state, cx| state.set_message("The active document changed. Reopen Export to try again.".into(), cx));
-                        window.close_dialog(cx);
-                        return;
-                    }
                     let mut options = export_prefs.borrow().clone();
                     options["coverAuthor"] = Value::from(author.read(cx).value().trim().to_owned());
                     window.close_dialog(cx);
-                    export_document(&view, pdf, options, Value::Null, cx);
+                    export_document(&view, &note, pdf, options, Value::Null, cx);
                 })))
     });
 }

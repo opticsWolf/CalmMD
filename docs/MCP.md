@@ -44,7 +44,7 @@ Implemented and building as of this document:
 | Browser-free headless exports in Rust | ✅ |
 | Rust-owned workspace state for read/write/list/search/outline/status | ✅ |
 | Rust file history and link-safe rename/move | ✅ |
-| 18 live-state tools | ✅ |
+| 22 live-state tools, 11 graph tools | ✅ |
 | 3 prompt templates (summary, follow-up guide, folder organisation) | ✅ |
 | 2 static resources + 2 resource templates | ✅ |
 | Client setup guide and agent skill | ✅ |
@@ -69,12 +69,12 @@ Rust MCP server                         crates/calmmd-core/src/mcp/
         ▼
 Rust workspace                          crates/calmmd-core/src/core/workspace.rs
   rooted path sandbox, live buffers, history, link rewrites, file ops
-        │  tauri event: calmmd://workspace
+        │  core event: calmmd://workspace
         ▼
 Webview controllers
   documents.applyWorkspaceContent / explorer.externalRenamed / externalTrashed
         │
-        │  tauri commands: core_workspace_sync / core_workspace_upsert_document
+        │  host commands: core_workspace_sync / core_workspace_upsert_document
         ▼
 Rust workspace mirror (user edits)
 
@@ -144,8 +144,8 @@ Tools return errors as `CallToolResult::error` with a text message. Prompts map 
 - `onMcpRequest(handler)`
 - `mcpRespond(response)`
 
-`src/platform/tauri.ts` implements them with `invoke`/`listen`. The memory/browser platforms
-return a disabled status and ignore requests, so the app still runs and tests in a browser.
+The web platforms return a disabled status and ignore requests, so the browser build still runs and
+tests. The desktop shell hosts MCP natively in `crates/calmmd-core`.
 
 ### 4.2 Document writes
 
@@ -163,8 +163,8 @@ saved as versions.
 
 ### 4.3 Explorer operations
 
-`createExplorer()` is the single entry point for create, rename and trash. MCP calls it rather than
-raw Tauri commands, so existing validation and retargeting still apply:
+`createExplorer()` is the single entry point for create, rename and trash in the web build. MCP calls
+the core services directly, and the same validation and retargeting rules apply:
 
 - name validation and `.md` default extension;
 - never overwrite on rename;
@@ -189,17 +189,18 @@ snapshots on both sides.
 MCP exports no longer call `src/app/exporter.ts`. `core/export/body.rs` takes the live text and
 output path resolved by `tools.rs`, renders it with the same Mordant pipeline used by the app, and
 embeds the vendored CSS/font assets. Takumi is the PDF backend; the browser/Paged.js path remains an
-explicit comparison option in the Tauri UI only.
+explicit comparison option in the browser build only.
 
 ---
 
 ## 5. Tool reference
 
-All tools except `calmmd_status` accept these optional routing fields:
+All `calmmd_*` tools except `calmmd_status` accept these optional routing fields; the graph tools below
+accept them only where they take a path:
 
 | Field | Meaning |
 |---|---|
-| `windowLabel` | Run the call in this Tauri window label |
+| `windowLabel` | Run the call in this window label |
 | `spaceId` | Resolve to the window holding this Space via `SpaceClaims` |
 
 With neither, the call goes to `main`.
@@ -228,6 +229,50 @@ With neither, the call goes to `main`.
 `prefs` is merged over `DEFAULT_EXPORT_PREFS`; PDF options use the same shape as the export dialog.
 Providing `cover`, or `prefs.cover: true`, generates a cover page with defaults derived from the
 note (front matter, first heading, today's date); an explicit `cover` object overrides those fields.
+
+### 5.5 Graph tools (`okf_*`)
+
+The same server also exposes OKFGraph's database, so a client needs one endpoint instead of two.
+The naming rule is the contract:
+
+| Prefix | Answers about | State |
+|---|---|---|
+| `calmmd_*` | The running app: buffers, tabs, folders, exports | Files and live buffers |
+| `calmmd_library_*` | Notes CalmMD stores **in** the library, addressed by path | Revision-checked, virtual paths |
+| `okf_*` | The graph itself: concepts, links, chunks, images | OKFGraph operations, by concept id |
+
+| Tool | Arguments | Notes |
+|---|---|---|
+| `okf_search` | `query`, `target?`, `limit?`, `concept_type?`, `tags?`, `where?`, `since?`/`until?`, `link_kinds?`, `near_id?`/`hops?`, `recency?`, graph-hop and ranking flags | Concepts, chunks or images; the only tool that needs an embedding model |
+| `okf_read` | `concept_id`, `include?`, `max_tokens?` | Body, chunks, document or context |
+| `okf_traverse` | `start_id`, `relationship?`, `direction?`, `depth?`, `target?`, `max_path_length?`, `link_kinds?` | Neighbours from a node, or a shortest path between two |
+| `okf_ingest` | `kind`, `md_path?`/`pdf_path?`/`thoughts?`, `topic?`, `title?`, `tags?`, `type?`, `extra?`, `mode?` | Adds content; `md_path`/`pdf_path` resolve inside the open folder |
+| `okf_export_bundle` | `output_dir`, `directory_id?`, `concept_type?`, `tags?`, `flavor?` | Writes an OKF bundle inside the open folder |
+| `okf_export_concept` | `concept_id`, `output_dir`, `flavor?` | One concept as Markdown |
+| `okf_list_images` | `concept_id` | Image metadata, no bytes |
+| `okf_get_image` | `asset_id` | Metadata plus base64 data |
+| `okf_update` | `concept_id`, `title?`, `description?`, `type?`, `tags?`, `add_tags?`, `remove_tags?`, `extra?`, `relations?` | Frontmatter only, never the body |
+| `okf_supersede` | `old_id`, `new_id` | Typed link plus `superseded` tags |
+| `okf_delete` | `concept_id` | Soft delete into `.okf-trash`, recoverable for 24h |
+
+These tools keep OKFGraph's own parameter names (`concept_id`, not `noteId`) and return OKFGraph's
+envelope verbatim:
+
+```jsonc
+{ "ok": true, "op": "search", "data": [ /* … */ ], "warnings": [], "error": null }
+```
+
+A failed operation is still a successful tool call with `ok: false` and an `error` body; only a
+missing library or a rejected path is a tool error. `ingest`, `update`, `supersede` and `delete`
+write, so an agent asks before calling them. Every call goes through the app's single library handle
+and the same lock as autosave and source imports, so MCP traffic cannot interleave with a write the
+app is performing. Paths (`md_path`, `pdf_path`, `output_dir`) are resolved inside the routed
+window's folder exactly like `calmmd_*` paths, plus the two routing fields.
+
+They require a build with the `okfgraph-library` feature. Without it the tools are still listed and
+answer that the build has no library. Headless hosts own the database themselves: pass
+`--library <path>` or set `OKFGRAPH_DB_PATH` (default `<data dir>/library.lbug`, the app's own
+location).
 
 ### 5.4 Export preferences
 
@@ -320,7 +365,9 @@ Clients discover them through `resources/list` and `resources/templates/list`.
 
 In the default GPUI shell, `--mcp` (or `CALMMD_MCP=1`) prints `CALMMD_MCP_URL` and
 `CALMMD_MCP_TOKEN` and copies `url · token: …` to the clipboard. The headless core host prints the
-same values. `npm run test:mcp` runs the 49-check smoke against either endpoint.
+same values plus `CALMMD_LIBRARY=<path>` when it opened a graph, and it accepts `--root <folder>`,
+`--data-dir <dir>` and `--library <db>`. `npm run test:mcp` runs the 52-check smoke against either
+endpoint; the two `okf_*` envelope checks skip in builds without the feature.
 
 ---
 
@@ -330,13 +377,13 @@ Rust:
 
 - `crates/calmmd-core/src/mcp/mod.rs`, `bridge.rs`, `tools.rs`
 - `crates/calmmd-core/src/core/workspace.rs`, `history.rs`, `links.rs`, `paths.rs` — live workspace services
-- `src-tauri/src/lib.rs` — module, setup, commands, `--mcp`
-- `src-tauri/Cargo.toml` / `Cargo.lock` — `rmcp`, `axum`, `tokio`, `uuid`, `schemars`, `sha2`; MSRV 1.91
+- `Cargo.lock` — `rmcp`, `axum`, `tokio`, `uuid`, `schemars`, `sha2`; MSRV 1.91
+  (the command wiring that lived in `src-tauri/src/lib.rs` is retired with the Tauri shell)
 
 TypeScript:
 
 - `src/mcp/types.ts` — shared wire shapes
-- `src/platform/{types,tauri,memory}.ts` — platform methods
+- `src/platform/{types,memory}.ts` — platform methods
 - `src/app/mcpBridge.ts` — dispatcher and listener installation
 - `src/app/documents.ts` — `setContentByPath()` and `onExternalEdit`
 - `src/app/exporter.ts` — headless export methods
@@ -365,8 +412,8 @@ Commands used:
 npm run typecheck
 npm test
 npm run build
-cd src-tauri && cargo check --all-targets
-cd src-tauri && cargo test mcp::
+cargo check --workspace --all-targets
+cargo test -p calmmd-core mcp::
 ```
 
 At the time of writing: TypeScript typecheck, build and 387 tests pass; Rust check and the three MCP
@@ -395,7 +442,7 @@ because no `en-US` OS dictionary is installed; they are unrelated to MCP.
 - **Explicit Tauri capabilities.** `core:default` was replaced with only the event, menu and
   window permissions the webview uses. `opener:allow-open-path` remains broad for user-initiated
   local links and export reveals.
-- **No per-root or per-tool permissions.** Today, starting the server grants all 18 tools for the
+- **No per-root or per-tool permissions.** Today, starting the server grants all 33 tools for the
   open folder. A settings panel with read/write/export/trash scopes is still open.
 - **No audit log.** File history captures content changes, but not which MCP client or tool made
   them.

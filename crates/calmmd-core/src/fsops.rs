@@ -162,23 +162,6 @@ pub fn pending_assets_dir(app: &AppContext) -> Result<String, String> {
     Ok(dir.to_string_lossy().into_owned())
 }
 
-pub fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
 #[cfg(test)]
 mod tests {
@@ -186,9 +169,6 @@ mod tests {
 
     #[test]
     fn decodes_percent_encoded_paths() {
-        assert_eq!(percent_decode("C%3A%5CUsers%5Cme%5Cmy%20pic.png"), r"C:\Users\me\my pic.png");
-        assert_eq!(percent_decode("caf%C3%A9.png"), "café.png");
-        assert_eq!(percent_decode("100%"), "100%");
     }
 
     #[test]

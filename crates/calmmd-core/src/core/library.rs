@@ -3,7 +3,7 @@
 //! fields; document bodies and graph indexing remain owned by OKFGraph.
 
 use super::paths::{is_markdown_path, path_key, validate_name, with_markdown_ext};
-use okfgraph::{ops::Router, settings::Settings};
+use okfgraph::{error::Envelope, ops::Router, settings::Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -284,6 +284,22 @@ impl Library {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Runs one OKFGraph operation through this handle's router and returns the
+    /// canonical `{ok, op, data, warnings, error}` envelope as pretty JSON.
+    ///
+    /// Every call takes the same lock as CalmMD's own writes, so an MCP client
+    /// cannot interleave with autosave, a backup restore or a source import.
+    /// A failed operation still returns an envelope, matching OKFGraph's own
+    /// server: the shape is the same whether the op succeeded or not.
+    pub fn call_op(&self, op: &str, params: Map<String, Value>) -> Result<String, String> {
+        let call = self.with_router(|router| Ok(router.call(op, &params)))?;
+        let envelope = match call {
+            Ok(data) => Envelope::success(op, data),
+            Err(failure) => Envelope::failure(op, &failure),
+        };
+        envelope.to_json_pretty().map_err(error)
     }
 
     fn with_router<T>(&self, run: impl FnOnce(&Router) -> Result<T, String>) -> Result<T, String> {

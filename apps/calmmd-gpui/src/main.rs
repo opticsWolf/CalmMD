@@ -6,6 +6,8 @@ mod platform;
 mod preview;
 #[cfg(feature = "research-agent")]
 mod research_agent;
+#[cfg(feature = "research-agent")]
+mod research_chat;
 mod services;
 mod single_instance;
 mod startup;

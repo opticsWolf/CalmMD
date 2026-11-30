@@ -12,6 +12,8 @@ use crate::core::{
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
+use crate::core::text::escape_html;
+use crate::core::text::percent_decode;
 use serde_json::{json, Value};
 use std::{fs, time::{SystemTime, UNIX_EPOCH}};
 
@@ -187,21 +189,6 @@ fn takumi_options(title: &str, prefs: &Value, cover: &Value) -> Result<TakumiPdf
     })
 }
 
-fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn map_tags(html: &str, mut map: impl FnMut(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
@@ -369,23 +356,6 @@ fn flatten_wiki_links(html: &str) -> String {
     out
 }
 
-fn decode_percent(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
 fn image_mime(path: &str) -> Option<&'static str> {
     let lower = path.to_ascii_lowercase();
@@ -421,7 +391,7 @@ fn embed_images(html: &str, doc_path: &str) -> Result<String, String> {
         if src.starts_with("data:") || src.starts_with("http:") || src.starts_with("https:") || src.starts_with("blob:") || src.starts_with("//") {
             return None;
         }
-        let decoded = decode_percent(&src);
+        let decoded = percent_decode(&src);
         let bytes = decoded.as_bytes();
         let file = if decoded.starts_with('/') || decoded.starts_with('\\') || (bytes.len() > 1 && bytes[1] == b':') {
             decoded

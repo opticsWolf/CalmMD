@@ -27,6 +27,18 @@ The library browser's **Export Backup** action creates a checksummed JSON archiv
 - `cargo check -p calmmd-gpui --locked --offline` — passed.
 - Formatting and `git diff --check` passed for the implementation changes. Runtime smoke tests and automated tests have not been run.
 
+## Implementation progress - 2026-11-28
+
+### One MCP surface for the app and the graph
+
+- CalmMD's MCP server now serves OKFGraph's operation vocabulary itself. Eleven `okf_*` tools (`search`, `read`, `traverse`, `ingest`, `export_bundle`, `export_concept`, `list_images`, `get_image`, `update`, `supersede`, `delete`) call `Router::call` through the app's single library handle, so a client needs one endpoint and one token instead of two servers. No OKFGraph `mcp` feature, no `clap` dependency, no second database owner.
+- Results are OKFGraph's own `{ok, op, data, warnings, error}` envelope, returned verbatim (`error::Envelope::to_json_pretty`), not re-serialised, so answers match the standalone server byte for byte. A failed operation is still a successful tool call carrying `ok: false`; only a closed library or a rejected path is a tool error.
+- Every call takes `Library`'s `Mutex<Router>` — the same lock autosave, source imports and backup restores use — which removes the documented external-writer race for MCP clients.
+- Path arguments (`md_path`, `pdf_path`, `output_dir`) go through `WorkspaceRegistry::resolve` like every `calmmd_*` path, so the graph tools cannot read or write outside the open folder.
+- The four `calmmd_library_*` tools stay: they are the app's path-addressed, revision-checked (CAS) view. `okf_read` is by concept id and has no revision.
+- The headless host now owns the database: `--library <path>` or `OKFGRAPH_DB_PATH`, default `<data dir>/library.lbug`. It opens the library before `start()` and prints `CALMMD_LIBRARY=<path>`; a failure is a warning, not a startup error, so the other tools keep working.
+- `GRAPH_OPS` is asserted against `okfgraph::ops::OP_NAMES` in a test, so an OKFGraph upgrade that renames an operation fails the build instead of failing at call time.
+
 ## Implementation progress - 2026-11-23
 
 ### Embedding model setup

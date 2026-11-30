@@ -32,21 +32,7 @@ use mordant::{
 
 use super::sourcemap::line_at;
 use crate::core::highlight::resolve;
-
-fn escape_html(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
+use crate::core::text::escape_html;
 
 /// JavaScript's `encodeURIComponent`, used for `wiki:` hrefs by the TypeScript renderer.
 fn encode_uri_component(value: &str) -> String {

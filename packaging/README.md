@@ -5,7 +5,7 @@ Everything needed to ship CalmMD through each channel, from the repository
 
 ## Every release
 
-1. Bump the version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`.
+1. Bump the version in `package.json` and `Cargo.toml` (`[workspace.package]`).
 2. Tag and push: `git tag v0.2.0 && git push --tags`. The **Release** workflow builds every platform,
    attaches the installers to a draft release, then adds `SHA256SUMS`.
 3. Check the draft, write notes, publish.

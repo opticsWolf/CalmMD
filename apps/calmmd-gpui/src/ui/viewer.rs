@@ -1,7 +1,7 @@
 use super::*;
 use calamine::{Data, Range, Reader, Sheets};
 use gpui_kit::component::{
-    menu::{DropdownMenu, PopupMenuItem},
+    menu::PopupMenuItem,
     table::{Column, DataTable, TableDelegate, TableState},
     Icon,
 };
@@ -483,7 +483,7 @@ impl Workbook {
                 .ghost()
                 .compact()
                 .flex_shrink_0()
-                .dropdown_menu(move |mut menu, _, _| {
+                .floating_dropdown(move |mut menu, _, _| {
                     for (index, name) in names.iter().enumerate() {
                         let viewer = viewer.clone();
                         menu = menu.item(

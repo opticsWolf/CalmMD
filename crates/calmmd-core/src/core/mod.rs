@@ -14,6 +14,9 @@ pub mod markdown;
 pub mod paths;
 pub mod session;
 pub mod spell;
+pub mod text;
+#[cfg(test)]
+pub mod testkit;
 pub mod workspace;
 
 use dto::{HighlightCodeResult, MarkdownParseResult, MarkdownRenderOptions, MarkdownRenderResult};

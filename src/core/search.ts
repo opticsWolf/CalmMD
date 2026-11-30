@@ -1,7 +1,8 @@
 /**
- * Search across the open folder. The desktop app walks the folder in Rust (`search_files`) and
- * returns matching lines. This module holds the shared rules: what counts as a match (here for
- * the browser build and tests; mirrored in src-tauri/src/search.rs) and where to highlight.
+ * Search across the open folder. The desktop app walks the folder in Rust
+ * (`calmmd-core`'s `search_files`) and returns matching lines. This module holds the shared
+ * rules — what counts as a match, and where to highlight — for the browser build and tests;
+ * `crates/calmmd-core/src/search.rs` mirrors them.
  */
 export interface SearchOptions {
   caseSensitive: boolean;

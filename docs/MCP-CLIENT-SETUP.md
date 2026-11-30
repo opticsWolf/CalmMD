@@ -170,7 +170,8 @@ configuration, or wait for the CalmMD stdio shim (see [open topics](MCP.md#91-tr
 Ask the client to list MCP servers, or use its MCP panel. You should see:
 
 - server name `calmmd`
-- 18 tools, including `calmmd_status`, `calmmd_windows`, `calmmd_undo_document` and `calmmd_triage_folder`
+- 33 tools: 22 `calmmd_*` (including `calmmd_status`, `calmmd_windows`, `calmmd_undo_document` and
+  `calmmd_triage_folder`) and 11 `okf_*` graph tools (`okf_search`, `okf_read`, `okf_traverse`, …)
 - 3 prompts: `calmmd_summarize`, `calmmd_follow_up_guide`, `calmmd_organize_folder`
 - 2 resources and 2 resource templates
 

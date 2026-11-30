@@ -5,6 +5,8 @@ use gpui_kit::{assets::IconName, component::Icon};
 #[derive(Clone, Copy, PartialEq)]
 enum FileOperation {
     OpenExternal,
+    Export(&'static str),
+    SelectTab,
     #[cfg(feature = "okfgraph-library")]
     Library(database::Operation),
     Open,
@@ -48,6 +50,47 @@ pub(super) fn open_original_action(path: String) -> Box<dyn Action> {
     })
 }
 
+pub(super) fn select_tab(path: String) -> Box<dyn Action> {
+    Box::new(FileAction {
+        path,
+        operation: FileOperation::SelectTab,
+    })
+}
+
+pub(super) fn export_submenu(
+    menu: PopupMenu,
+    path: &str,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let path = path.to_owned();
+    menu.submenu_with_icon(
+        Some(file_icons::menu_action(IconName::FileDown)),
+        tr(cx, "Export"),
+        window,
+        cx,
+        move |mut menu, _, cx| {
+            for (label, ext) in [
+                ("PDF...", "pdf"),
+                ("HTML...", "html"),
+                ("Word (.docx)…", "docx"),
+                ("Excel (.xlsx)…", "xlsx"),
+                ("PowerPoint (.pptx)…", "pptx"),
+            ] {
+                menu = menu.menu_with_icon(
+                    tr(cx, label),
+                    file_icons::menu_action(IconName::FileDown),
+                    Box::new(FileAction {
+                        path: path.clone(),
+                        operation: FileOperation::Export(ext),
+                    }),
+                );
+            }
+            menu.scrollable(false)
+        },
+    )
+}
+
 pub(super) fn register(cx: &mut App, windows: &WindowList) {
     let windows = windows.clone();
     cx.on_action(move |action: &FileAction, cx| {
@@ -67,6 +110,11 @@ fn execute(action: FileAction, view: Entity<AppView>, window: &mut Window, cx: &
     let platform = active_view.platform.clone();
     let path = action.path;
     match action.operation {
+        FileOperation::SelectTab => state.update(cx, |s, cx| s.open_document(&path, cx)),
+        FileOperation::Export(ext) => match ext {
+            "pdf" | "html" => parity::export_options(view, window, cx, ext == "pdf", Some(&path)),
+            _ => office::export(&view, Some(&path), ext, cx),
+        },
         #[cfg(feature = "okfgraph-library")]
         FileOperation::Library(op) => database::execute(op, path, state, window, cx),
         #[cfg(feature = "okfgraph-library")]
@@ -373,6 +421,7 @@ impl Entry {
         let destination = directory.then(|| path.clone());
         let drop_state = state.clone();
         let open = path.clone();
+        let middle = path.clone();
         let bookmark = path.clone();
         let close = path.clone();
         let menu_path = path.clone();
@@ -402,6 +451,19 @@ impl Entry {
         .pr_1()
         .min_w(px(0.))
         .w_full()
+        .when(can_open && !directory, |row| {
+            row.on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |sidebar, _, _, cx| {
+                    cx.stop_propagation();
+                    sidebar.selected_source = Some(middle.clone());
+                    sidebar
+                        .state
+                        .update(cx, |s, cx| s.open_in_new_tab(&middle, cx));
+                    cx.notify();
+                }),
+            )
+        })
         .when_some(dragged, |row, note| {
             row.on_drag(note, |note, _, _, cx| {
                 cx.new(|_| NoteDragPreview(basename(&note.path)))
@@ -480,7 +542,8 @@ impl Entry {
                     IconName::Bookmark
                 })
                 .custom(bookmark_variant)
-                .compact()
+                .small()
+                .flex_shrink_0()
                 .toggled(marked)
                 .tooltip(mark_title)
                 .accessibility_label(mark_title)
@@ -499,7 +562,7 @@ impl Entry {
                 Button::new("close-root")
                     .icon(IconName::X)
                     .custom(navigation_action_variant(cx))
-                    .compact()
+                    .small()
                     .tooltip(tr(cx, "Close Folder"))
                     .accessibility_label(tr(cx, "Close Folder"))
                     .on_click(move |_, window, cx| {
@@ -513,8 +576,10 @@ impl Entry {
                     }),
             )
         })
-        .context_menu(move |menu, _, cx| {
-            context_menu(menu, &menu_path, directory, root, favourite, marked, cx)
+        .context_menu(move |menu, window, cx| {
+            context_menu(
+                menu, &menu_path, directory, root, favourite, marked, window, cx,
+            )
         });
         div().px_1().child(row).into_any_element()
     }
@@ -527,7 +592,8 @@ fn context_menu(
     root: bool,
     favourite: bool,
     marked: bool,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let add = |menu: PopupMenu, label, icon, operation| {
         let icon = if operation == FileOperation::Open {
@@ -637,6 +703,9 @@ fn context_menu(
             IconName::Trash,
             FileOperation::Trash,
         );
+    }
+    if !directory && calmmd_core::core::paths::is_markdown_path(path) {
+        menu = export_submenu(menu.separator(), path, window, cx);
     }
     menu.scrollable(false)
 }
