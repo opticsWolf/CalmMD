@@ -1,0 +1,6 @@
+# lbug 0.23.1's C++ bridge calls std::numeric_limits<uint64_t>::max().
+# Windows headers define `max` as a macro unless NOMINMAX is set first, which
+# breaks the bridge with C2589/C2059. Keep the define for all cc-rs builds;
+# it is a no-op outside MSVC headers.
+[env]
+CXXFLAGS = { value = "-DNOMINMAX", force = false }

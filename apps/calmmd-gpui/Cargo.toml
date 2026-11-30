@@ -28,7 +28,7 @@ rig-memory = { version = "=0.47.0", default-features = false, features = ["fs"],
 rig-reqwest = { version = "=0.47.0", default-features = false, features = ["rustls"], optional = true }
 base64 = { version = "0.22", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
-gossamer = { package = "gossamer-web", version = "=0.13.0", default-features = false, optional = true }
+gossamer = { package = "gossamer-web", version = "=0.13.1", default-features = false, optional = true }
 image = { version = "=0.25.10", default-features = false, features = ["png", "bmp", "jpeg", "webp", "gif"] }
 rfd = "0.15"
 markdown = "1.0"
